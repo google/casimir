@@ -208,6 +208,12 @@ pub struct State {
     /// Payload of the segments received so far for an incomplete
     /// Data Message, indexed by Conn ID.
     pub data_segments: [SegmentBuffer; 16],
+    /// Listen Mode Routing Table configured by the DH.
+    pub listen_routing_table: Vec<nci::ListenModeRoutingEntry>,
+    /// Entries of a Listen Mode Routing Table that the DH is still sending.
+    pub pending_listen_routing_table: Vec<nci::ListenModeRoutingEntry>,
+    /// Power sub-state configured by CORE_SET_POWER_SUB_STATE_CMD.
+    pub power_sub_state: nci::PowerState,
 }
 
 impl State {
@@ -269,6 +275,9 @@ impl<'a> Controller<'a> {
                 exit_frames: vec![],
                 command_segments: SegmentBuffer::default(),
                 data_segments: Default::default(),
+                listen_routing_table: vec![],
+                pending_listen_routing_table: vec![],
+                power_sub_state: nci::PowerState::SwitchedOnState,
             },
         }
     }

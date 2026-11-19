@@ -116,7 +116,7 @@ Core management
 | CORE_GENERIC_ERROR_NTF          | Not started  | Unused in the implementation so far             |
 | CORE_INTERFACE_ERROR_NTF        |              |                                                 |
 +---------------------------------+--------------+-------------------------------------------------+
-| CORE_SET_POWER_SUB_STATE_CMD    | In progress  | Implemented as stub                             |
+| CORE_SET_POWER_SUB_STATE_CMD    | Completed    |                                                 |
 | CORE_SET_POWER_SUB_STATE_RSP    |              |                                                 |
 +---------------------------------+--------------+-------------------------------------------------+
 
@@ -126,10 +126,10 @@ RF management
 | RF_DISCOVER_MAP_CMD             | Completed    |                                                 |
 | RF_DISCOVER_MAP_RSP             |              |                                                 |
 +---------------------------------+--------------+-------------------------------------------------+
-| RF_SET_LISTEN_MODE_ROUTING_CMD  | In progress  | Implemented as stub                             |
+| RF_SET_LISTEN_MODE_ROUTING_CMD  | In progress  | Supports AID and ISO-DEP protocol routing       |
 | RF_SET_LISTEN_MODE_ROUTING_RSP  |              |                                                 |
 +---------------------------------+--------------+-------------------------------------------------+
-| RF_GET_LISTEN_MODE_ROUTING_CMD  | In progress  | Implemented as stub                             |
+| RF_GET_LISTEN_MODE_ROUTING_CMD  | In progress  | Returns entries in RSP instead of NTF           |
 | RF_GET_LISTEN_MODE_ROUTING_RSP  |              |                                                 |
 | RF_GET_LISTEN_MODE_ROUTING_NTF  |              |                                                 |
 +---------------------------------+--------------+-------------------------------------------------+

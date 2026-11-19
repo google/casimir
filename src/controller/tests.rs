@@ -16,6 +16,7 @@ use super::config::{
     LA_BIT_FRAME_SDD, LA_PLATFORM_CONFIG, LA_SEL_INFO, LLCP_VERSION, PA_DEVICES_LIMIT,
     TOTAL_DURATION,
 };
+use super::rf::DH_ROUTE;
 use super::*;
 use crate::packets::rf;
 use std::convert::TryFrom;
@@ -40,6 +41,9 @@ fn create_test_state() -> State {
         exit_frames: vec![],
         command_segments: SegmentBuffer::default(),
         data_segments: Default::default(),
+        listen_routing_table: vec![],
+        pending_listen_routing_table: vec![],
+        power_sub_state: nci::PowerState::SwitchedOnState,
     }
 }
 
@@ -1040,4 +1044,432 @@ fn test_reassemble_rejects_oversized_packet() {
     let err = reassemble(&mut buf, over_hdr, &[0x55; 253], &over).unwrap_err();
     assert!(err.to_string().contains("maximum reassembled size"), "{err}");
     assert_eq!(buf, SegmentBuffer::default());
+}
+
+// Listen Mode Routing.
+
+const NDEF_AID: [u8; 7] = [0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01];
+const GESTURE_EXCHANGE_AID: [u8; 6] = [0xA0, 0x00, 0x00, 0x04, 0x76, 0x09];
+const SELECT_FILE: [u8; 7] = [0x00, 0xA4, 0x00, 0x0C, 0x02, 0xE1, 0x03];
+const READ_BINARY: [u8; 5] = [0x00, 0xB0, 0x00, 0x00, 0x0F];
+const NOT_FOUND: [u8; 2] = [0x6A, 0x82];
+/// Power State value of a routing entry that only applies when the
+/// device is switched on.
+const SWITCHED_ON: u8 = 0x01;
+
+fn routing_entry(
+    r#type: nci::ListenModeRoutingEntryType,
+    route: u8,
+    power_states: u8,
+    value: &[u8],
+) -> nci::ListenModeRoutingEntry {
+    nci::ListenModeRoutingEntry {
+        r#type,
+        match_longer_aids: nci::FeatureFlag::Disabled,
+        match_shorter_aids: nci::FeatureFlag::Disabled,
+        routing_blocked_for_unsupported_power_modes: nci::FeatureFlag::Disabled,
+        value: [&[route, power_states], value].concat(),
+    }
+}
+
+fn aid_entry(route: u8, aid: &[u8]) -> nci::ListenModeRoutingEntry {
+    routing_entry(nci::ListenModeRoutingEntryType::AidBasedRouting, route, SWITCHED_ON, aid)
+}
+
+fn iso_dep_entry(route: u8, power_states: u8) -> nci::ListenModeRoutingEntry {
+    let iso_dep = u8::from(nci::RfProtocolType::IsoDep);
+    let r#type = nci::ListenModeRoutingEntryType::ProtocolBasedRouting;
+    routing_entry(r#type, route, power_states, &[iso_dep])
+}
+
+fn select(aid: &[u8]) -> Vec<u8> {
+    [&[0x00, 0xA4, 0x04, 0x00, u8::try_from(aid.len()).unwrap()], aid, &[0x00]].concat()
+}
+
+/// Encode a control packet as it is sent on the NCI transport.
+fn encode(packet: impl TryInto<nci::ControlPacket, Error = pdl_runtime::EncodeError>) -> Vec<u8> {
+    let mut bytes = packet.try_into().unwrap().encode_to_vec().unwrap();
+    // The payload length is set by the NCI writer, not by the encoder.
+    bytes[2] = u8::try_from(bytes.len() - 3).unwrap();
+    bytes
+}
+
+fn routing_response(routing_entries: &[nci::ListenModeRoutingEntry]) -> Vec<u8> {
+    encode(nci::RfGetListenModeRoutingResponse {
+        status: nci::Status::Ok,
+        more_to_follow: 0,
+        routing_entries: routing_entries.to_vec(),
+    })
+}
+
+impl Peers {
+    async fn set_routing(
+        &mut self,
+        more_to_follow: u8,
+        routing_entries: &[nci::ListenModeRoutingEntry],
+    ) {
+        self.write_nci(&encode(nci::RfSetListenModeRoutingCommand {
+            more_to_follow,
+            routing_entries: routing_entries.to_vec(),
+        }))
+        .await;
+        assert_eq!(
+            self.read_nci().await,
+            encode(nci::RfSetListenModeRoutingResponse { status: nci::Status::Ok })
+        );
+    }
+
+    async fn get_routing(&mut self) -> Vec<u8> {
+        self.write_nci(&encode(nci::RfGetListenModeRoutingCommand {})).await;
+        self.read_nci().await
+    }
+
+    async fn set_power_sub_state(&mut self, power_state: nci::PowerState) {
+        self.write_nci(&encode(nci::CoreSetPowerSubStateCommand { power_state })).await;
+        assert_eq!(
+            self.read_nci().await,
+            encode(nci::CoreSetPowerSubStateResponse { status: nci::Status::Ok })
+        );
+    }
+
+    async fn core_reset(&mut self, reset_type: nci::ResetType) {
+        self.write_nci(&encode(nci::CoreResetCommand { reset_type })).await;
+        assert_eq!(self.read_nci().await[..2], [0x40, 0x00]);
+        assert_eq!(self.read_nci().await[..2], [0x60, 0x00]);
+    }
+
+    /// Send an ISO-DEP frame from the RF endpoint to the controller.
+    fn send_rf_data(&mut self, data: &[u8]) {
+        let packet: rf::RfPacket = rf::Data {
+            sender: PEER_ID,
+            receiver: NFCC_ID,
+            technology: rf::Technology::NfcA,
+            protocol: rf::Protocol::IsoDep,
+            bitrate: rf::BitRate::BitRate106KbitS,
+            power_level: 255,
+            data: data.to_vec(),
+        }
+        .try_into()
+        .unwrap();
+        self.rf_tx.send(packet).unwrap();
+    }
+
+    /// Send `apdu` from the RF endpoint, and check that the DH receives it
+    /// and that the controller does not answer it.
+    async fn expect_forwarded(&mut self, apdu: &[u8]) {
+        self.send_rf_data(apdu);
+        assert_eq!(
+            self.read_nci().await,
+            [&[0x00, 0x00, u8::try_from(apdu.len()).unwrap()], apdu].concat()
+        );
+        self.assert_no_rf_packet();
+    }
+
+    /// Send `data` from the RF endpoint, and check that the controller
+    /// answers it with `response` without sending anything to the DH.
+    async fn expect_answered(&mut self, data: &[u8], response: &[u8]) {
+        self.send_rf_data(data);
+        assert_eq!(self.read_rf_data().await, response);
+        // The next packet received by the DH is the response to its
+        // command.
+        self.get_config().await;
+    }
+}
+
+#[tokio::test]
+async fn test_listen_mode_routing_roundtrip() {
+    let (mut peers, mut nfcc) = setup();
+    let first = [aid_entry(DH_ROUTE, &NDEF_AID), aid_entry(DH_ROUTE, &GESTURE_EXCHANGE_AID)];
+    let second = [iso_dep_entry(DH_ROUTE, SWITCHED_ON)];
+
+    run(&mut nfcc, async {
+        assert_eq!(peers.get_routing().await, routing_response(&[]));
+
+        // The table is not replaced until the last command is received.
+        peers.set_routing(1, &first).await;
+        assert_eq!(peers.get_routing().await, routing_response(&[]));
+        peers.set_routing(0, &second).await;
+        assert_eq!(
+            peers.get_routing().await,
+            routing_response(&[first.as_slice(), &second].concat())
+        );
+
+        // A new table replaces the previous one.
+        peers.set_routing(0, &second).await;
+        assert_eq!(peers.get_routing().await, routing_response(&second));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_listen_mode_routing_rejects_oversized_table() {
+    let (mut peers, mut nfcc) = setup();
+    let batch = vec![aid_entry(DH_ROUTE, &[0xA0; 16]); 10];
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, &[aid_entry(DH_ROUTE, &NDEF_AID)]).await;
+
+        // 20 entries * 20 encoded bytes = 400 bytes <= 512; adding 6 more pushes over 512.
+        peers.set_routing(1, &batch).await;
+        peers.set_routing(1, &batch).await;
+        peers
+            .write_nci(&encode(nci::RfSetListenModeRoutingCommand {
+                more_to_follow: 0,
+                routing_entries: batch[..6].to_vec(),
+            }))
+            .await;
+        assert_eq!(
+            peers.read_nci().await,
+            encode(nci::RfSetListenModeRoutingResponse { status: nci::Status::Failed })
+        );
+        assert_eq!(peers.get_routing().await, routing_response(&[]));
+    })
+    .await;
+}
+
+/// A Type 4 Tag session routed to the DH: the SELECT AID command and the
+/// commands that follow it are all sent to the DH.
+async fn test_ndef_session_forwarded(routing_table: &[nci::ListenModeRoutingEntry]) {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = ISO_DEP_LISTEN;
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, routing_table).await;
+        peers.expect_forwarded(&select(&NDEF_AID)).await;
+        peers.expect_forwarded(&SELECT_FILE).await;
+        peers.expect_forwarded(&READ_BINARY).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_ndef_session_forwarded_with_aid_route() {
+    test_ndef_session_forwarded(&[aid_entry(DH_ROUTE, &NDEF_AID)]).await;
+}
+
+#[tokio::test]
+async fn test_ndef_session_forwarded_with_iso_dep_route() {
+    test_ndef_session_forwarded(&[iso_dep_entry(DH_ROUTE, SWITCHED_ON)]).await;
+}
+
+#[tokio::test]
+async fn test_gesture_exchange_forwarded() {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = ISO_DEP_LISTEN;
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, &[aid_entry(DH_ROUTE, &GESTURE_EXCHANGE_AID)]).await;
+        peers.expect_forwarded(&select(&GESTURE_EXCHANGE_AID)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_unrouted_select_aid_without_routing_table() {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = ISO_DEP_LISTEN;
+
+    run(&mut nfcc, async {
+        peers.expect_answered(&select(&NDEF_AID), &NOT_FOUND).await;
+    })
+    .await;
+
+    assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
+}
+
+#[tokio::test]
+async fn test_unrouted_select_aid_without_matching_entry() {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = ISO_DEP_LISTEN;
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, &[aid_entry(DH_ROUTE, &GESTURE_EXCHANGE_AID)]).await;
+        peers.expect_answered(&select(&NDEF_AID), &NOT_FOUND).await;
+    })
+    .await;
+
+    assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
+}
+
+#[tokio::test]
+async fn test_select_aid_routed_to_nfcee_not_found() {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = ISO_DEP_LISTEN;
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, &[aid_entry(0x01, &NDEF_AID)]).await;
+        peers.expect_answered(&select(&NDEF_AID), &NOT_FOUND).await;
+    })
+    .await;
+
+    assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
+}
+
+#[tokio::test]
+async fn test_select_aid_respects_power_sub_state() {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = ISO_DEP_LISTEN;
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, &[aid_entry(DH_ROUTE, &NDEF_AID)]).await;
+        peers.expect_forwarded(&select(&NDEF_AID)).await;
+
+        peers.set_power_sub_state(nci::PowerState::SwitchedOnSubstate3).await;
+        peers.expect_answered(&select(&NDEF_AID), &NOT_FOUND).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_core_reset_keep_config_preserves_listen_routing() {
+    let (mut peers, mut nfcc) = setup();
+    let table = [aid_entry(DH_ROUTE, &NDEF_AID)];
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, &table).await;
+        peers.core_reset(nci::ResetType::KeepConfig).await;
+        assert_eq!(peers.get_routing().await, routing_response(&table));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_core_reset_config_clears_listen_routing_and_power_sub_state() {
+    let (mut peers, mut nfcc) = setup();
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, &[aid_entry(DH_ROUTE, &NDEF_AID)]).await;
+        peers.set_power_sub_state(nci::PowerState::SwitchedOnSubstate3).await;
+        peers.core_reset(nci::ResetType::ResetConfig).await;
+        assert_eq!(peers.get_routing().await, routing_response(&[]));
+    })
+    .await;
+
+    assert_eq!(nfcc.state.power_sub_state, nci::PowerState::SwitchedOnState);
+}
+
+#[tokio::test]
+async fn test_empty_frame_answered_by_controller() {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = ISO_DEP_LISTEN;
+
+    run(&mut nfcc, async {
+        peers.set_routing(0, &[iso_dep_entry(DH_ROUTE, SWITCHED_ON)]).await;
+        peers.expect_answered(&[], &[]).await;
+    })
+    .await;
+}
+
+#[test]
+fn test_resolve_aid_route_matches_by_specificity() {
+    use nci::FeatureFlag::Enabled;
+    let mut state = create_test_state();
+    let longer_aid = [NDEF_AID.as_slice(), &[0xFF]].concat();
+
+    state.listen_routing_table = vec![
+        aid_entry(3, &GESTURE_EXCHANGE_AID),
+        nci::ListenModeRoutingEntry { match_longer_aids: Enabled, ..aid_entry(1, &NDEF_AID[..5]) },
+        nci::ListenModeRoutingEntry { match_shorter_aids: Enabled, ..aid_entry(2, &longer_aid) },
+        iso_dep_entry(4, SWITCHED_ON),
+    ];
+    assert_eq!(state.resolve_aid_route(&GESTURE_EXCHANGE_AID), Some(3), "exact match");
+    assert_eq!(state.resolve_aid_route(&NDEF_AID[..5]), Some(1), "exact match");
+    assert_eq!(state.resolve_aid_route(&NDEF_AID), Some(1), "entry is a prefix");
+    assert_eq!(state.resolve_aid_route(&NDEF_AID[..4]), Some(2), "entry is longer");
+    assert_eq!(state.resolve_aid_route(&[1, 2, 3]), Some(4), "ISO-DEP route");
+}
+
+#[test]
+fn test_resolve_aid_route_disallows_partial_match_by_default() {
+    let mut state = create_test_state();
+    let longer_aid = [NDEF_AID.as_slice(), &[0xFF]].concat();
+    state.listen_routing_table = vec![aid_entry(1, &NDEF_AID[..5]), aid_entry(2, &longer_aid)];
+    assert_eq!(state.resolve_aid_route(&NDEF_AID), None);
+}
+
+#[test]
+fn test_resolve_aid_route_uses_empty_aid_as_default() {
+    let mut state = create_test_state();
+    state.listen_routing_table = vec![aid_entry(5, &[])];
+    assert_eq!(state.resolve_aid_route(&NDEF_AID), Some(5));
+}
+
+#[test]
+fn test_resolve_aid_route_prefers_shorter_match_over_empty_aid_default() {
+    let mut state = create_test_state();
+    state.listen_routing_table = vec![
+        aid_entry(5, &[]),
+        nci::ListenModeRoutingEntry {
+            match_shorter_aids: nci::FeatureFlag::Enabled,
+            ..aid_entry(2, &NDEF_AID)
+        },
+    ];
+    assert_eq!(state.resolve_aid_route(&NDEF_AID[..5]), Some(2));
+}
+
+#[test]
+fn test_resolve_aid_route_prefers_longest_prefix() {
+    let mut state = create_test_state();
+    state.listen_routing_table = vec![
+        nci::ListenModeRoutingEntry {
+            match_longer_aids: nci::FeatureFlag::Enabled,
+            ..aid_entry(1, &NDEF_AID[..4])
+        },
+        nci::ListenModeRoutingEntry {
+            match_longer_aids: nci::FeatureFlag::Enabled,
+            ..aid_entry(2, &NDEF_AID[..6])
+        },
+    ];
+    assert_eq!(state.resolve_aid_route(&NDEF_AID), Some(2));
+}
+
+#[test]
+fn test_resolve_aid_route_empty_aid_does_not_match_shorter_entry() {
+    let mut state = create_test_state();
+    state.listen_routing_table = vec![nci::ListenModeRoutingEntry {
+        match_shorter_aids: nci::FeatureFlag::Enabled,
+        ..aid_entry(1, &NDEF_AID)
+    }];
+    assert_eq!(state.resolve_aid_route(&[]), None);
+}
+
+#[test]
+fn test_resolve_aid_route_preserves_table_order_on_tie() {
+    let mut state = create_test_state();
+    state.listen_routing_table = vec![aid_entry(1, &NDEF_AID), aid_entry(2, &NDEF_AID)];
+    assert_eq!(state.resolve_aid_route(&NDEF_AID), Some(1));
+}
+
+#[test]
+fn test_resolve_aid_route_falls_back_to_lower_priority_aid_on_unsupported_power_state() {
+    let mut state = create_test_state();
+    state.power_sub_state = nci::PowerState::SwitchedOnSubstate3;
+    state.listen_routing_table = vec![
+        aid_entry(1, &NDEF_AID),
+        routing_entry(nci::ListenModeRoutingEntryType::AidBasedRouting, 5, 0x20, &[]),
+        iso_dep_entry(4, 0x20),
+    ];
+    assert_eq!(state.resolve_aid_route(&NDEF_AID), Some(5));
+}
+
+#[test]
+fn test_resolve_aid_route_falls_back_to_iso_dep_on_unsupported_power_state() {
+    let mut state = create_test_state();
+    state.power_sub_state = nci::PowerState::SwitchedOnSubstate3;
+    state.listen_routing_table = vec![aid_entry(1, &NDEF_AID), iso_dep_entry(4, 0x20)];
+    assert_eq!(state.resolve_aid_route(&NDEF_AID), Some(4));
+}
+
+#[test]
+fn test_resolve_aid_route_blocks_when_unsupported_power_mode_blocked() {
+    let mut state = create_test_state();
+    state.power_sub_state = nci::PowerState::SwitchedOnSubstate3;
+    state.listen_routing_table = vec![
+        nci::ListenModeRoutingEntry {
+            routing_blocked_for_unsupported_power_modes: nci::FeatureFlag::Enabled,
+            ..aid_entry(1, &NDEF_AID)
+        },
+        iso_dep_entry(4, 0x20),
+    ];
+    assert_eq!(state.resolve_aid_route(&NDEF_AID), None);
 }
