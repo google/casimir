@@ -24,7 +24,14 @@ genrule(
 rust_library(
     name = "casimir_lib",
     srcs = [
-        "src/controller.rs",
+        "src/controller/android.rs",
+        "src/controller/config.rs",
+        "src/controller/core.rs",
+        "src/controller/data.rs",
+        "src/controller/mod.rs",
+        "src/controller/nfcee.rs",
+        "src/controller/rf.rs",
+        "src/controller/tests.rs",
         "src/crc.rs",
         "src/lib.rs",
         "src/packets.rs",
