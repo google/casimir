@@ -36,6 +36,7 @@ pub mod nci {
     use tokio::io::{AsyncRead, AsyncWrite};
 
     const PBF_MASK: u8 = 0x10;
+    const CONTROL_OID_MASK: u8 = 0x3f;
 
     impl ConnId {
         /// Create a Conn ID with `id` as an offset in the range of dynamic
@@ -91,6 +92,14 @@ pub mod nci {
         }
     }
 
+    fn segment_key(mt: MessageType, [b0, b1, _]: [u8; 3]) -> (u8, Option<u8>) {
+        let channel = b0 & !PBF_MASK;
+        match mt {
+            MessageType::Data => (channel, None),
+            _ => (channel, Some(b1 & CONTROL_OID_MASK)),
+        }
+    }
+
     /// Read NCI Control and Data packets received on the NCI transport.
     /// Performs recombination of the segmented packets.
     pub struct Reader {
@@ -115,7 +124,8 @@ pub mod nci {
             use tokio::io::AsyncReadExt;
 
             const HEADER_SIZE: usize = 3;
-            let mut complete_packet = vec![0; HEADER_SIZE];
+            let mut complete_packet = Vec::new();
+            let mut expected_key = None;
 
             // Note on reassembly:
             // - for each segment of a Control Message, the header of the
@@ -123,18 +133,47 @@ pub mod nci {
             // - for each segment of a Data Message the header of the Data
             //   Packet SHALL contain the same MT and Conn ID.
             // Thus it is correct to keep only the last header of the segmented
-            // packet.
+            // packet once segment keys match.
             loop {
                 // Read the common packet header.
                 let mut header_bytes = [0; HEADER_SIZE];
                 self.socket.read_exact(&mut header_bytes).await?;
                 let header = PacketHeader::decode_full(&header_bytes)?;
-                if let Some(dst) = complete_packet.first_chunk_mut::<HEADER_SIZE>() {
+                let key = segment_key(header.mt(), header_bytes);
+                let payload_length = usize::from(header.payload_length());
+
+                let is_first = match expected_key {
+                    Some(expected) if expected != key => {
+                        anyhow::bail!(
+                            "mismatched NCI continuation segment header: expected {expected:?}, got {key:?}"
+                        );
+                    }
+                    Some(_) => false,
+                    None => {
+                        expected_key = Some(key);
+                        true
+                    }
+                };
+
+                let next_len = if is_first {
+                    HEADER_SIZE + payload_length
+                } else {
+                    complete_packet.len() + payload_length
+                };
+                let max_packet_size = usize::from(u16::MAX);
+                if next_len > max_packet_size {
+                    anyhow::bail!(
+                        "NCI packet exceeds maximum reassembled size ({next_len} > {max_packet_size})"
+                    );
+                }
+
+                if is_first {
+                    complete_packet.extend_from_slice(&header_bytes);
+                } else if let Some(dst) = complete_packet.first_chunk_mut::<HEADER_SIZE>() {
                     *dst = header_bytes;
                 }
 
                 // Read the packet payload.
-                let payload_length = usize::from(header.payload_length());
                 let mut payload_bytes = vec![0; payload_length];
                 self.socket.read_exact(&mut payload_bytes).await?;
                 complete_packet.extend(payload_bytes);
@@ -305,6 +344,7 @@ impl From<rf::DeactivateReason> for nci::DeactivationReason {
 #[cfg(test)]
 mod tests {
     use super::nci;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn test_nci_reader_writer_multi_segment_roundtrip() {
@@ -321,5 +361,52 @@ mod tests {
 
         let expected = [&[0x20, 0x02, 0x05], &packet[3..]].concat();
         assert_eq!(reassembled, expected);
+    }
+    #[tokio::test]
+    async fn test_nci_reader_rejects_mismatched_continuation_headers() {
+        for (label, input) in [
+            ("control OID", &[0x30, 0x01, 0x01, 0xaa, 0x20, 0x02, 0x01, 0xbb][..]),
+            ("control GID", &[0x30, 0x01, 0x01, 0xaa, 0x21, 0x01, 0x01, 0xbb][..]),
+            ("data ConnId", &[0x12, 0x00, 0x01, 0xaa, 0x03, 0x00, 0x01, 0xbb][..]),
+            ("message type", &[0x30, 0x01, 0x01, 0xaa, 0x40, 0x01, 0x01, 0xbb][..]),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let mut reader = nci::Reader::new(server);
+            client.write_all(input).await.unwrap();
+            let err = reader.read().await.unwrap_err();
+            assert!(err.to_string().contains("mismatched NCI continuation"), "{label}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_nci_reader_accepts_max_packet_size() {
+        let (mut client, server) = tokio::io::duplex(128 * 1024);
+        let mut reader = nci::Reader::new(server);
+
+        // 3B header + 256 * 255B + 252B = 65,535B (exact u16::MAX).
+        let full_segment = [&[0x30, 0x01, 255], [0x55; 255].as_slice()].concat();
+        for _ in 0..256 {
+            client.write_all(&full_segment).await.unwrap();
+        }
+        client.write_all(&[&[0x20, 0x01, 252], [0x55; 252].as_slice()].concat()).await.unwrap();
+
+        assert_eq!(reader.read().await.unwrap().len(), usize::from(u16::MAX));
+    }
+
+    #[tokio::test]
+    async fn test_nci_reader_rejects_oversized_packet() {
+        let (mut client, server) = tokio::io::duplex(128 * 1024);
+        let mut reader = nci::Reader::new(server);
+
+        // 3B header + 256 * 255B + 253B = 65,536B; final header alone proves pre-allocation check.
+        let full_segment = [&[0x30, 0x01, 255], [0x55; 255].as_slice()].concat();
+        for _ in 0..256 {
+            client.write_all(&full_segment).await.unwrap();
+        }
+        client.write_all(&[0x20, 0x01, 253]).await.unwrap();
+        drop(client);
+
+        let err = reader.read().await.unwrap_err();
+        assert!(err.to_string().contains("maximum reassembled size"), "{err}");
     }
 }
