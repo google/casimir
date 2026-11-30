@@ -28,12 +28,12 @@ pub mod nci {
         /// Create a Conn ID with `id` as an offset in the range of dynamic
         /// identifiers.
         pub fn from_dynamic(id: u8) -> Self {
-            ConnId::try_from(id + 2).expect("valid dynamic ConnId")
+            id.checked_add(2).and_then(|v| ConnId::try_from(v).ok()).expect("valid dynamic ConnId")
         }
 
         /// Return the index for a dynamic Conn ID.
         pub fn to_dynamic(id: Private<u8>) -> u8 {
-            *id - 2
+            id.checked_sub(2).expect("valid dynamic ConnId")
         }
     }
 
@@ -46,22 +46,33 @@ pub mod nci {
         /// Create an RF Discovery ID with `id` as an offset in the range of
         /// non-reserved identifiers.
         pub fn from_index(id: usize) -> Self {
-            RfDiscoveryId::try_from(id as u8 + 1).expect("valid RfDiscoveryId")
+            u8::try_from(id)
+                .ok()
+                .and_then(|v| v.checked_add(1))
+                .and_then(|v| RfDiscoveryId::try_from(v).ok())
+                .filter(|v| matches!(v, RfDiscoveryId::Id(_)))
+                .expect("valid RfDiscoveryId")
         }
 
         /// Return the index for a valid RF Discovery ID.
         pub fn to_index(id: Private<u8>) -> usize {
-            *id as usize - 1
+            usize::from(id.checked_sub(1).expect("valid RfDiscoveryId"))
         }
     }
 
     impl NfceeId {
         pub fn nfcee(id: u8) -> Self {
-            NfceeId::try_from(id).expect("valid NfceeId")
+            NfceeId::try_from(id)
+                .ok()
+                .filter(|v| matches!(v, NfceeId::Nfcee(_)))
+                .expect("valid NfceeId")
         }
 
         pub fn hci_nfcee(id: u8) -> Self {
-            NfceeId::try_from(id).expect("valid hci NfceeId")
+            NfceeId::try_from(id)
+                .ok()
+                .filter(|v| matches!(v, NfceeId::HciNfcee(_)))
+                .expect("valid hci NfceeId")
         }
     }
 
