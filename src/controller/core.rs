@@ -49,6 +49,9 @@ impl Controller<'_> {
         self.state.discover_configuration.clear();
         self.state.rf_state = RfState::Idle;
         self.state.rf_poll_responses.clear();
+        for segments in &mut self.state.data_segments {
+            segments.clear();
+        }
 
         self.send_control(nci::CoreResetResponse { status: nci::Status::Ok }).await?;
 
@@ -331,6 +334,10 @@ impl Controller<'_> {
                 nci::Status::Rejected
             }
         };
+
+        if status == nci::Status::Ok {
+            self.state.clear_data_segments(cmd.conn_id());
+        }
 
         self.send_control(nci::CoreConnCloseResponse { status }).await?;
 

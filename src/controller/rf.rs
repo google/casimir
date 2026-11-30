@@ -254,6 +254,7 @@ impl Controller<'_> {
         // Update the state now to prevent interface activation from
         // completing if a remote device is being selected.
         (next_state, self.state.rf_state) = (self.state.rf_state, next_state);
+        self.state.clear_data_segments(nci::ConnId::StaticRf);
 
         self.send_control(nci::RfDeactivateResponse { status }).await?;
 
@@ -567,6 +568,7 @@ impl Controller<'_> {
             rf_interface: nci::RfInterfaceType::IsoDep,
         };
         self.state.last_rf_received_time = Some(Instant::now());
+        self.state.clear_data_segments(nci::ConnId::StaticRf);
 
         // [DIGITAL] 14.6.2 RATS Response (Answer To Select)
         // Construct the response from the values passed in the configuration
@@ -646,6 +648,7 @@ impl Controller<'_> {
             rf_interface,
         };
         self.state.last_rf_received_time = Some(Instant::now());
+        self.state.clear_data_segments(nci::ConnId::StaticRf);
 
         // Save the activation parameters for the RF frame interface
         // implementation. Note: TL is not included in the RATS response
@@ -717,6 +720,7 @@ impl Controller<'_> {
 
         // Deactivate the active RF interface if applicable.
         if next_state != self.state.rf_state {
+            self.state.clear_data_segments(nci::ConnId::StaticRf);
             self.field_info(rf::FieldStatus::FieldOff, 255).await?;
             self.send_control(nci::RfDeactivateNotification {
                 deactivation_type: cmd.type_().into(),

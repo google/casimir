@@ -113,6 +113,75 @@ pub struct RfExitFrame {
     mask: Vec<u8>,
 }
 
+const PBF_MASK: u8 = 0x10;
+const CONTROL_OID_MASK: u8 = 0x3f;
+const HEADER_SIZE: usize = 3;
+
+fn segment_key(mt: nci::MessageType, [b0, b1, _]: [u8; HEADER_SIZE]) -> (u8, Option<u8>) {
+    let channel = b0 & !PBF_MASK;
+    match mt {
+        nci::MessageType::Data => (channel, None),
+        _ => (channel, Some(b1 & CONTROL_OID_MASK)),
+    }
+}
+
+/// Segments buffered so far for an incomplete segmented NCI message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SegmentBuffer {
+    payload: Vec<u8>,
+    expected_key: Option<(u8, Option<u8>)>,
+}
+
+impl SegmentBuffer {
+    fn clear(&mut self) {
+        self.payload.clear();
+        self.expected_key = None;
+    }
+}
+
+/// Append the payload of an NCI packet segment to `segments`, validating that
+/// continuation headers match the opening segment and that the reassembled
+/// packet fits within `u16::MAX` bytes before allocating.
+/// Returns the reassembled packet if the segment is the last segment, or `None`
+/// if more segments are expected.
+fn reassemble(
+    segments: &mut SegmentBuffer,
+    header_bytes: [u8; HEADER_SIZE],
+    payload: &[u8],
+    header: &nci::PacketHeader,
+) -> Result<Option<Vec<u8>>> {
+    let key = segment_key(header.mt(), header_bytes);
+    if let Some(expected) = segments.expected_key {
+        if expected != key {
+            segments.clear();
+            anyhow::bail!(
+                "mismatched NCI continuation segment header: expected {expected:?}, got {key:?}"
+            );
+        }
+    } else {
+        segments.expected_key = Some(key);
+    }
+
+    let next_len = HEADER_SIZE + segments.payload.len() + payload.len();
+    let max_packet_size = usize::from(u16::MAX);
+    if next_len > max_packet_size {
+        segments.clear();
+        anyhow::bail!(
+            "NCI packet exceeds maximum reassembled size ({next_len} > {max_packet_size})"
+        );
+    }
+
+    segments.payload.extend_from_slice(payload);
+    match header.pbf() {
+        nci::PacketBoundaryFlag::Incomplete => Ok(None),
+        nci::PacketBoundaryFlag::CompleteOrFinal => {
+            let packet = [header_bytes.as_slice(), &segments.payload].concat();
+            segments.clear();
+            Ok(Some(packet))
+        }
+    }
+}
+
 /// State of an NFCC instance.
 #[allow(missing_docs)]
 pub struct State {
@@ -133,6 +202,27 @@ pub struct State {
     pub exit_frame_timeout: Duration,
     pub exit_frame_start_time: Option<std::time::Instant>,
     pub exit_frames: Vec<RfExitFrame>,
+    /// Payload of the segments received so far for an incomplete
+    /// Control Message.
+    pub command_segments: SegmentBuffer,
+    /// Payload of the segments received so far for an incomplete
+    /// Data Message, indexed by Conn ID.
+    pub data_segments: [SegmentBuffer; 16],
+}
+
+impl State {
+    /// Segments received so far for an incomplete Data Message on the
+    /// selected Logical Connection.
+    fn data_segments(&mut self, conn_id: nci::ConnId) -> Option<&mut SegmentBuffer> {
+        self.data_segments.get_mut(usize::from(u8::from(conn_id)))
+    }
+
+    /// Clear any buffered incomplete Data Message segments for `conn_id`.
+    pub(super) fn clear_data_segments(&mut self, conn_id: nci::ConnId) {
+        if let Some(segments) = self.data_segments(conn_id) {
+            segments.clear();
+        }
+    }
 }
 
 /// State of an NFCC instance.
@@ -177,6 +267,8 @@ impl<'a> Controller<'a> {
                 exit_frame_timeout: Duration::from_millis(0),
                 exit_frame_start_time: None,
                 exit_frames: vec![],
+                command_segments: SegmentBuffer::default(),
+                data_segments: Default::default(),
             },
         }
     }
@@ -314,6 +406,96 @@ impl<'a> Controller<'a> {
         }
     }
 
+    /// Handle one NCI packet segment received from the DH. Segmented messages
+    /// are reassembled here, separately for Control Messages and for each
+    /// Logical Connection, as the DH can send a Control Message between two
+    /// segments of a Data Message.
+    async fn receive_nci(&mut self, segment: &[u8]) -> Result<()> {
+        let Some((header_bytes, payload)) = segment.split_first_chunk::<HEADER_SIZE>() else {
+            warn!("[{}] NCI packet shorter than header", self.id);
+            return Ok(());
+        };
+        let header = match nci::PacketHeader::decode_full(header_bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                warn!("[{}] failed to decode NCI packet header: {err}", self.id);
+                return Ok(());
+            }
+        };
+        match header.mt() {
+            nci::MessageType::Data => {
+                let conn_id = match nci::DataPacket::decode(segment) {
+                    Ok((p, _)) => p.conn_id(),
+                    Err(err) => {
+                        warn!("[{}] failed to decode NCI data packet: {err}", self.id);
+                        return Ok(());
+                    }
+                };
+                let Some(segments) = self.state.data_segments(conn_id) else {
+                    warn!("[{}] invalid NCI data packet conn_id: {conn_id:?}", self.id);
+                    return Ok(());
+                };
+                let packet = match reassemble(segments, *header_bytes, payload, &header) {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => return self.incomplete_data(conn_id).await,
+                    Err(err) => {
+                        warn!("[{}] {err}", self.id);
+                        return Ok(());
+                    }
+                };
+                match nci::DataPacket::decode(&packet) {
+                    Ok((p, _)) => self.receive_data(p).await?,
+                    Err(err) => warn!("[{}] failed to decode NCI data packet: {err}", self.id),
+                }
+            }
+            nci::MessageType::Command => {
+                let segments = &mut self.state.command_segments;
+                let packet = match reassemble(segments, *header_bytes, payload, &header) {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => return Ok(()),
+                    Err(err) => {
+                        warn!("[{}] {err}", self.id);
+                        return Ok(());
+                    }
+                };
+                match nci::ControlPacket::decode(&packet) {
+                    Ok((p, _)) => self.receive_command(p).await?,
+                    Err(err) => warn!("[{}] failed to decode NCI command packet: {err}", self.id),
+                }
+            }
+            mt => {
+                warn!("[{}] unexpected message type {:?} in received NCI packet", self.id, mt);
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle a segment of a Data Message that is not the last one.
+    ///
+    /// [NCI] 4.4.4 Credits are counted in Data Packets, not in Data Messages:
+    /// the DH spends one credit for each segment, and with a single credit
+    /// it cannot send the next segment until that credit is given back.
+    /// The credit for the last segment is given back when the complete
+    /// message is processed (see rf_conn_data).
+    async fn incomplete_data(&mut self, conn_id: nci::ConnId) -> Result<()> {
+        // Flow control is only enabled on the static RF connection, while an
+        // RF interface is activated.
+        let rf_active = matches!(
+            self.state.rf_state,
+            RfState::PollActive { .. } | RfState::ListenActive { .. }
+        );
+        if !matches!(conn_id, nci::ConnId::StaticRf) || !rf_active {
+            return Ok(());
+        }
+        self.send_control(nci::CoreConnCreditsNotification {
+            connections: vec![nci::ConnectionCredits {
+                conn_id: nci::ConnId::StaticRf,
+                credits: 1,
+            }],
+        })
+        .await
+    }
+
     async fn run_until<O>(&mut self, future: impl Future<Output = O>) -> Result<O> {
         let mut future = pin!(future);
         loop {
@@ -327,34 +509,7 @@ impl<'a> Controller<'a> {
                         }
                         None => return Err(anyhow::anyhow!("nci channel closed")),
                     };
-                    let Some(header_bytes) = packet.get(..3) else {
-                        warn!("[{}] NCI packet shorter than header", self.id);
-                        continue;
-                    };
-                    let header = match nci::PacketHeader::decode_full(header_bytes) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            warn!("[{}] failed to decode NCI packet header: {err}", self.id);
-                            continue;
-                        }
-                    };
-                    match header.mt() {
-                        nci::MessageType::Data => {
-                            match nci::DataPacket::decode(&packet) {
-                                Ok((p, _)) => self.receive_data(p).await?,
-                                Err(err) => warn!("[{}] failed to decode NCI data packet: {err}", self.id),
-                            }
-                        }
-                        nci::MessageType::Command => {
-                            match nci::ControlPacket::decode(&packet) {
-                                Ok((p, _)) => self.receive_command(p).await?,
-                                Err(err) => warn!("[{}] failed to decode NCI command packet: {err}", self.id),
-                            }
-                        }
-                        mt => {
-                            warn!("[{}] unexpected message type {:?} in received NCI packet", self.id, mt);
-                        }
-                    }
+                    self.receive_nci(&packet).await?;
                 },
                 rf_packet = self.rf_rx.recv() => {
                     self.receive_rf(
@@ -383,6 +538,7 @@ impl<'a> Controller<'a> {
                 | RfState::WaitForSelectResponse { .. } => {
                     self.state.rf_state = RfState::Discovery;
                     self.state.last_rf_received_time = None;
+                    self.state.clear_data_segments(nci::ConnId::StaticRf);
                     self.send_control(nci::RfDeactivateNotification {
                         deactivation_type: nci::DeactivationType::Discovery,
                         deactivation_reason: nci::DeactivationReason::RfLinkLoss,

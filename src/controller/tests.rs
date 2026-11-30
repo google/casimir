@@ -38,6 +38,8 @@ fn create_test_state() -> State {
         exit_frame_timeout: Duration::from_millis(0),
         exit_frame_start_time: None,
         exit_frames: vec![],
+        command_segments: SegmentBuffer::default(),
+        data_segments: Default::default(),
     }
 }
 
@@ -703,4 +705,339 @@ async fn test_controller_receive_rf_packets() {
         Some(Instant::now().checked_sub(Duration::from_millis(6000)).unwrap());
     assert!(controller.tick().await.is_ok());
     assert_eq!(controller.state.rf_state, RfState::Discovery);
+}
+
+// NCI segmentation and credit based flow control.
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::mpsc::error::TryRecvError;
+
+/// Bound on each test scenario, so that a credit deadlock fails the test
+/// instead of hanging it.
+const TIMEOUT: Duration = Duration::from_secs(2);
+const NFCC_ID: u16 = 1;
+const PEER_ID: u16 = 2;
+
+const INCOMPLETE: u8 = 0x10;
+const FINAL: u8 = 0x00;
+
+/// CORE_CONN_CREDITS_NTF granting one credit to the static RF connection.
+const RF_CREDIT: [u8; 6] = [0x60, 0x06, 0x03, 0x01, 0x00, 0x01];
+/// CORE_GET_CONFIG_CMD for TOTAL_DURATION and PA_BAIL_OUT, as one segment
+/// and split in two segments.
+const GET_CONFIG: [u8; 6] = [0x20, 0x03, 0x03, 0x02, 0x00, 0x08];
+const GET_CONFIG_SEGMENT_1: [u8; 5] = [0x30, 0x03, 0x02, 0x02, 0x00];
+const GET_CONFIG_SEGMENT_2: [u8; 4] = [0x20, 0x03, 0x01, 0x08];
+
+const ISO_DEP_POLL: RfState = RfState::PollActive {
+    id: PEER_ID,
+    rf_interface: nci::RfInterfaceType::IsoDep,
+    rf_technology: rf::Technology::NfcA,
+    rf_protocol: rf::Protocol::IsoDep,
+};
+const ISO_DEP_LISTEN: RfState = RfState::ListenActive {
+    id: PEER_ID,
+    rf_interface: nci::RfInterfaceType::IsoDep,
+    rf_technology: rf::Technology::NfcA,
+    rf_protocol: rf::Protocol::IsoDep,
+};
+
+/// The Device Host and the remote RF endpoint connected to the tested
+/// controller.
+struct Peers {
+    nci_tx: DuplexStream,
+    nci_rx: DuplexStream,
+    rf_tx: mpsc::UnboundedSender<rf::RfPacket>,
+    rf_rx: mpsc::UnboundedReceiver<rf::RfPacket>,
+}
+
+/// Create a controller connected to the returned peers.
+fn setup() -> (Peers, Controller<'static>) {
+    let (host_nci_tx, nfcc_nci_rx) = tokio::io::duplex(4096);
+    let (nfcc_nci_tx, host_nci_rx) = tokio::io::duplex(4096);
+    let (peer_rf_tx, nfcc_rf_rx) = mpsc::unbounded_channel();
+    let (nfcc_rf_tx, peer_rf_rx) = mpsc::unbounded_channel();
+    // The controller borrows the NCI stream; leak it to keep the setup
+    // in one function.
+    let nci_stream = Box::leak(Box::new(Box::pin(nci::Reader::new(nfcc_nci_rx).into_stream())));
+    let nfcc = Controller::new(
+        NFCC_ID,
+        nci_stream.as_mut(),
+        nci::Writer::new(nfcc_nci_tx),
+        nfcc_rf_rx,
+        nfcc_rf_tx,
+    );
+    let peers =
+        Peers { nci_tx: host_nci_tx, nci_rx: host_nci_rx, rf_tx: peer_rf_tx, rf_rx: peer_rf_rx };
+    (peers, nfcc)
+}
+
+impl Peers {
+    /// Write raw bytes to the NCI transport of the controller.
+    async fn write_nci(&mut self, bytes: &[u8]) {
+        self.nci_tx.write_all(bytes).await.unwrap();
+    }
+
+    /// Write one segment of a data packet on the static RF connection.
+    async fn write_rf_data(&mut self, pbf: u8, payload: &[u8]) {
+        self.write_nci(&[pbf, 0x00, u8::try_from(payload.len()).unwrap()]).await;
+        self.write_nci(payload).await;
+    }
+
+    /// Read one packet segment from the NCI transport of the controller.
+    async fn read_nci(&mut self) -> Vec<u8> {
+        let mut segment = vec![0; 3];
+        self.nci_rx.read_exact(&mut segment).await.unwrap();
+        let mut payload = vec![0; usize::from(segment[2])];
+        self.nci_rx.read_exact(&mut payload).await.unwrap();
+        segment.extend(payload);
+        segment
+    }
+
+    /// Send a control command, and check that the response is the next
+    /// packet sent by the controller.
+    async fn get_config(&mut self) -> Vec<u8> {
+        self.write_nci(&GET_CONFIG).await;
+        let response = self.read_nci().await;
+        assert_eq!(response[..2], [0x40, 0x03], "expected CORE_GET_CONFIG_RSP");
+        response
+    }
+
+    /// Read the payload of the next data packet sent to the RF endpoint.
+    async fn read_rf_data(&mut self) -> Vec<u8> {
+        match self.rf_rx.recv().await.unwrap().specialize().unwrap() {
+            rf::RfPacketChild::Data(data) => {
+                assert_eq!(data.sender(), NFCC_ID);
+                assert_eq!(data.receiver(), PEER_ID);
+                data.data().clone()
+            }
+            packet => panic!("unexpected RF packet {packet:?}"),
+        }
+    }
+
+    fn assert_no_rf_packet(&mut self) {
+        assert_eq!(self.rf_rx.try_recv().err(), Some(TryRecvError::Empty));
+    }
+
+    /// Select the controller as an ISO-DEP listener.
+    async fn activate_listen(&mut self) {
+        let select: rf::RfPacket = rf::IsoDepT4ATSelectCommand {
+            sender: PEER_ID,
+            receiver: NFCC_ID,
+            bitrate: rf::BitRate::BitRate106KbitS,
+            power_level: 255,
+            param: 0x80,
+        }
+        .try_into()
+        .unwrap();
+        self.rf_tx.send(select).unwrap();
+        let activated = self.read_nci().await;
+        assert_eq!(activated[..2], [0x61, 0x05], "expected RF_INTF_ACTIVATED_NTF");
+        assert_eq!(activated[8], 1, "initial number of credits");
+        assert!(matches!(
+            self.rf_rx.recv().await.unwrap().specialize().unwrap(),
+            rf::RfPacketChild::IsoDepT4ATSelectResponse(_)
+        ));
+    }
+}
+
+/// Run the controller until the test scenario completes.
+async fn run(nfcc: &mut Controller<'_>, scenario: impl Future<Output = ()>) {
+    nfcc.run_until(time::timeout(TIMEOUT, scenario))
+        .await
+        .unwrap()
+        .expect("timeout: the controller did not send the expected packets");
+}
+
+/// Send a data packet split in `segment_count` segments on the static RF
+/// connection. Each segment must be credited as soon as it is received,
+/// and the payload must be forwarded once, when complete.
+async fn test_segmented_rf_data(rf_state: RfState, segment_count: usize) {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = rf_state;
+
+    run(&mut nfcc, async {
+        let mut payload = vec![];
+        for index in 1..segment_count {
+            let segment = [u8::try_from(index).unwrap(); 255];
+            peers.write_rf_data(INCOMPLETE, &segment).await;
+            assert_eq!(peers.read_nci().await, RF_CREDIT);
+            peers.assert_no_rf_packet();
+            payload.extend(segment);
+        }
+
+        let segment = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5];
+        peers.write_rf_data(FINAL, &segment).await;
+        payload.extend(segment);
+
+        assert_eq!(peers.read_rf_data().await, payload);
+        assert_eq!(peers.read_nci().await, RF_CREDIT);
+
+        // No other credit or RF packet is pending.
+        peers.get_config().await;
+        peers.assert_no_rf_packet();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_rf_data_2_segments_poll() {
+    test_segmented_rf_data(ISO_DEP_POLL, 2).await;
+}
+
+#[tokio::test]
+async fn test_rf_data_3_segments_poll() {
+    test_segmented_rf_data(ISO_DEP_POLL, 3).await;
+}
+
+#[tokio::test]
+async fn test_rf_data_2_segments_listen() {
+    test_segmented_rf_data(ISO_DEP_LISTEN, 2).await;
+}
+
+#[tokio::test]
+async fn test_rf_data_3_segments_listen() {
+    test_segmented_rf_data(ISO_DEP_LISTEN, 3).await;
+}
+
+#[tokio::test]
+async fn test_rf_data_interleaved_with_control_command() {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = ISO_DEP_POLL;
+
+    run(&mut nfcc, async {
+        let expected_response = peers.get_config().await;
+
+        peers.write_rf_data(INCOMPLETE, &[0xa5; 255]).await;
+        assert_eq!(peers.read_nci().await, RF_CREDIT);
+
+        assert_eq!(peers.get_config().await, expected_response);
+        peers.assert_no_rf_packet();
+
+        peers.write_rf_data(FINAL, &[0x5a; 6]).await;
+        assert_eq!(peers.read_rf_data().await, [[0xa5; 255].as_slice(), &[0x5a; 6]].concat());
+        assert_eq!(peers.read_nci().await, RF_CREDIT);
+    })
+    .await;
+}
+
+/// Abort a segmented data packet with `command`, activate the RF interface
+/// again, and check that the next data packet does not include the payload
+/// of the aborted packet.
+async fn test_aborted_rf_data(command: &[u8], response_count: usize) {
+    let listen_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = RfState::Discovery;
+    nfcc.state.discover_configuration = listen_configuration.clone();
+
+    run(&mut nfcc, async {
+        peers.activate_listen().await;
+        peers.write_rf_data(INCOMPLETE, &[0xa5; 255]).await;
+        assert_eq!(peers.read_nci().await, RF_CREDIT);
+
+        peers.write_nci(command).await;
+        for _ in 0..response_count {
+            let response = peers.read_nci().await;
+            assert_eq!(response[1], command[1], "unexpected opcode");
+        }
+    })
+    .await;
+
+    assert!(!matches!(nfcc.state.rf_state, RfState::ListenActive { .. }));
+    nfcc.state.rf_state = RfState::Discovery;
+    nfcc.state.discover_configuration = listen_configuration;
+
+    run(&mut nfcc, async {
+        peers.activate_listen().await;
+        peers.write_rf_data(FINAL, &[1, 2, 3]).await;
+        assert_eq!(peers.read_rf_data().await, [1, 2, 3]);
+        assert_eq!(peers.read_nci().await, RF_CREDIT);
+        peers.assert_no_rf_packet();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_rf_data_aborted_by_deactivate() {
+    // RF_DEACTIVATE_CMD(Discovery), answered with RF_DEACTIVATE_RSP and
+    // RF_DEACTIVATE_NTF.
+    test_aborted_rf_data(&[0x21, 0x06, 0x01, 0x03], 2).await;
+}
+
+#[tokio::test]
+async fn test_rf_data_aborted_by_reset() {
+    // CORE_RESET_CMD(KeepConfig), answered with CORE_RESET_RSP and
+    // CORE_RESET_NTF.
+    test_aborted_rf_data(&[0x20, 0x00, 0x01, 0x00], 2).await;
+}
+
+#[tokio::test]
+async fn test_segmented_control_command() {
+    let (mut peers, mut nfcc) = setup();
+
+    run(&mut nfcc, async {
+        let expected_response = peers.get_config().await;
+        assert_eq!(expected_response[3], 0x00, "expected STATUS_OK");
+        assert_eq!(expected_response[4], 2, "expected two parameters");
+
+        peers.write_nci(&GET_CONFIG_SEGMENT_1).await;
+        peers.write_nci(&GET_CONFIG_SEGMENT_2).await;
+        assert_eq!(peers.read_nci().await, expected_response);
+
+        // No credit is pending.
+        assert_eq!(peers.get_config().await, expected_response);
+    })
+    .await;
+}
+
+#[test]
+fn test_reassemble_rejects_mismatched_continuation_headers() {
+    for (label, seg1, seg2) in [
+        ("control OID", [0x30, 0x01, 0x01], [0x20, 0x02, 0x01]),
+        ("control GID", [0x30, 0x01, 0x01], [0x21, 0x01, 0x01]),
+        ("data ConnId", [0x12, 0x00, 0x01], [0x03, 0x00, 0x01]),
+        ("message type", [0x30, 0x01, 0x01], [0x40, 0x01, 0x01]),
+    ] {
+        let mut buf = SegmentBuffer::default();
+        let h1 = nci::PacketHeader::decode_full(&seg1).unwrap();
+        assert!(reassemble(&mut buf, seg1, &[0xaa], &h1).unwrap().is_none());
+
+        let h2 = nci::PacketHeader::decode_full(&seg2).unwrap();
+        let err = reassemble(&mut buf, seg2, &[0xbb], &h2).unwrap_err();
+        assert!(err.to_string().contains("mismatched NCI continuation"), "{label}: {err}");
+        assert_eq!(buf, SegmentBuffer::default());
+    }
+}
+
+#[test]
+fn test_reassemble_accepts_max_packet_size() {
+    let mut buf = SegmentBuffer::default();
+    let inc_hdr = [0x30, 0x01, 255];
+    let inc = nci::PacketHeader::decode_full(&inc_hdr).unwrap();
+    for _ in 0..256 {
+        assert!(reassemble(&mut buf, inc_hdr, &[0x55; 255], &inc).unwrap().is_none());
+    }
+    let fin_hdr = [0x20, 0x01, 252];
+    let fin = nci::PacketHeader::decode_full(&fin_hdr).unwrap();
+    let packet = reassemble(&mut buf, fin_hdr, &[0x55; 252], &fin).unwrap().unwrap();
+    assert_eq!(packet.len(), usize::from(u16::MAX));
+    assert_eq!(buf, SegmentBuffer::default());
+}
+
+#[test]
+fn test_reassemble_rejects_oversized_packet() {
+    let mut buf = SegmentBuffer::default();
+    let inc_hdr = [0x30, 0x01, 255];
+    let inc = nci::PacketHeader::decode_full(&inc_hdr).unwrap();
+    for _ in 0..256 {
+        assert!(reassemble(&mut buf, inc_hdr, &[0x55; 255], &inc).unwrap().is_none());
+    }
+    let over_hdr = [0x20, 0x01, 253];
+    let over = nci::PacketHeader::decode_full(&over_hdr).unwrap();
+    let err = reassemble(&mut buf, over_hdr, &[0x55; 253], &over).unwrap_err();
+    assert!(err.to_string().contains("maximum reassembled size"), "{err}");
+    assert_eq!(buf, SegmentBuffer::default());
 }
