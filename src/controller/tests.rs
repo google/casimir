@@ -41,6 +41,7 @@ fn create_test_state() -> State {
         listen_routing_table: vec![],
         pending_listen_routing_table: vec![],
         power_sub_state: nci::PowerState::SwitchedOnState,
+        poll_timer: PollTimer::Idle,
     }
 }
 
@@ -134,29 +135,71 @@ fn test_poller_preserves_role_during_collision() {
 
 #[test]
 fn test_observe_mode_and_exit_frame_timeout() {
-    let mut state = create_test_state();
-    state.passive_observe_mode = nci::TechnologyMask::NfcA.into();
-    state.last_observe_mode_state = Some(nci::TechnologyMask::NfcA.into());
-    state.exit_frame_timeout = Duration::from_millis(50);
-    state.exit_frame_start_time =
-        Some(Instant::now().checked_sub(Duration::from_millis(100)).unwrap());
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
 
-    // Simulate tick checking timeout
-    if let Some(exit_frame_start_time) = state.exit_frame_start_time {
-        let timeout_ms = state.exit_frame_timeout.as_millis();
-        let elapsed_ms = exit_frame_start_time.elapsed().as_millis();
-        if elapsed_ms > timeout_ms {
-            state.exit_frame_start_time = None;
-            state.passive_observe_mode =
-                state.last_observe_mode_state.unwrap_or(nci::TechnologyMask::AllOn.into());
-        }
+    controller
+        .handle_nci(
+            &encode(nci::AndroidSetPassiveObserverExitFrameCommand {
+                more: 0,
+                timeout: 50u16.to_le(),
+                exit_frames: vec![],
+            }),
+            t0,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+    controller
+        .handle_nci(
+            &encode(nci::AndroidPassiveObserveModeCommand {
+                passive_observe_mode: nci::PassiveObserveMode::try_from(0x01).unwrap(),
+            }),
+            t0,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+
+    // WUPA ([0x52]) triggers exit-frame suspension in observe mode.
+    let poll: rf::RfPacket = rf::PollCommand {
+        sender: PEER_ID,
+        receiver: u16::MAX,
+        technology: rf::Technology::NfcA,
+        protocol: rf::Protocol::Undetermined,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: 255,
+        format: rf::PollingFrameFormat::Short,
+        payload: vec![0x52],
     }
+    .try_into()
+    .unwrap();
+    controller.handle_rf(&poll, t0).unwrap();
+    while controller.drain_nci().next().is_some() {}
 
-    assert!(
-        state.exit_frame_start_time.is_none(),
-        "Exit frame start time should be cleared after timeout"
-    );
-    assert_eq!(state.passive_observe_mode, nci::TechnologyMask::NfcA.into());
+    assert_eq!(controller.state.passive_observe_mode, u8::from(nci::PassiveObserveMode::Disable));
+    let resume_at = t0 + Duration::from_millis(50);
+    assert_eq!(controller.next_deadline(), Some(resume_at));
+
+    controller.tick(resume_at).unwrap();
+    assert!(controller.state.exit_frame_start_time.is_none());
+    assert_eq!(controller.state.passive_observe_mode, nci::TechnologyMask::AllOn.into());
+    assert_eq!(controller.next_deadline(), Some(t0 + RF_INACTIVITY_TIMEOUT));
+    let resumed = read_nci(&mut controller);
+    assert_eq!(resumed[..2], [0x6f, 0x0c]);
+
+    controller.tick(t0 + RF_INACTIVITY_TIMEOUT).unwrap();
+    assert_eq!(controller.next_deadline(), None);
 }
 
 #[test]
@@ -437,22 +480,15 @@ fn test_rf_inactivity_timeout_detection() {
     );
 }
 
-#[tokio::test]
-async fn test_controller_core_commands() {
-    let (_nci_rx_writer, nci_rx_reader) = tokio::io::duplex(4096);
-    let (_nci_tx_reader, nci_tx_writer) = tokio::io::duplex(4096);
-    let (_rf_peer_tx, rf_rx) = mpsc::unbounded_channel();
-    let (rf_tx, _rf_peer_rx) = mpsc::unbounded_channel();
-
-    let mut nci_stream_pin = std::pin::pin!(nci::Reader::new(nci_rx_reader).into_stream());
-    let nci_writer = nci::Writer::new(nci_tx_writer);
-    let mut controller = Controller::new(1, nci_stream_pin.as_mut(), nci_writer, rf_rx, rf_tx);
+#[test]
+fn test_controller_core_commands() {
+    let now = Instant::now();
+    let mut controller = Controller::new(1, now);
 
     // 1. Core Reset (ResetConfig)
     assert!(
         controller
-            .core_reset(nci::CoreResetCommand { reset_type: nci::ResetType::ResetConfig })
-            .await
+            .core_reset(&nci::CoreResetCommand { reset_type: nci::ResetType::ResetConfig })
             .is_ok()
     );
     assert_eq!(controller.state.rf_state, RfState::Idle);
@@ -461,7 +497,6 @@ async fn test_controller_core_commands() {
     assert!(
         controller
             .core_init(nci::CoreInitCommand { feature_enable: nci::FeatureEnable {} })
-            .await
             .is_ok()
     );
 
@@ -476,7 +511,7 @@ async fn test_controller_core_commands() {
             nci::ConfigParameter { id: nci::ConfigParameterId::PaBailOut, value: vec![0x01] },
         ],
     };
-    assert!(controller.core_set_config(set_config).await.is_ok());
+    assert!(controller.core_set_config(&set_config).is_ok());
     assert_eq!(
         controller.state.config_parameters.get(nci::ConfigParameterId::TotalDuration).unwrap(),
         400u16.to_le_bytes()
@@ -486,15 +521,14 @@ async fn test_controller_core_commands() {
     let get_config = nci::CoreGetConfigCommand {
         parameters: vec![nci::ConfigParameterId::TotalDuration, nci::ConfigParameterId::PowerState],
     };
-    assert!(controller.core_config(get_config).await.is_ok());
+    assert!(controller.core_config(&get_config).is_ok());
 
     // 5. Core Set Power Sub State
     assert!(
         controller
-            .core_set_power_sub_state(nci::CoreSetPowerSubStateCommand {
+            .core_set_power_sub_state(&nci::CoreSetPowerSubStateCommand {
                 power_state: nci::PowerState::SwitchedOnSubstate1,
             })
-            .await
             .is_ok()
     );
 
@@ -506,28 +540,21 @@ async fn test_controller_core_commands() {
             value: vec![0x00, nci::RfProtocolType::IsoDep as u8],
         }],
     };
-    assert!(controller.core_conn_create(conn_create).await.is_ok());
+    assert!(controller.core_conn_create(&conn_create).is_ok());
     assert!(controller.state.logical_connections[0].is_some());
 
     assert!(
         controller
-            .core_conn_close(nci::CoreConnCloseCommand { conn_id: nci::ConnId::from_dynamic(0) })
-            .await
+            .core_conn_close(&nci::CoreConnCloseCommand { conn_id: nci::ConnId::from_dynamic(0) })
             .is_ok()
     );
     assert!(controller.state.logical_connections[0].is_none());
 }
 
-#[tokio::test]
-async fn test_controller_rf_discovery_and_routing() {
-    let (_nci_rx_writer, nci_rx_reader) = tokio::io::duplex(4096);
-    let (_nci_tx_reader, nci_tx_writer) = tokio::io::duplex(4096);
-    let (_rf_peer_tx, rf_rx) = mpsc::unbounded_channel();
-    let (rf_tx, _rf_peer_rx) = mpsc::unbounded_channel();
-
-    let mut nci_stream_pin = std::pin::pin!(nci::Reader::new(nci_rx_reader).into_stream());
-    let nci_writer = nci::Writer::new(nci_tx_writer);
-    let mut controller = Controller::new(1, nci_stream_pin.as_mut(), nci_writer, rf_rx, rf_tx);
+#[test]
+fn test_controller_rf_discovery_and_routing() {
+    let now = Instant::now();
+    let mut controller = Controller::new(1, now);
 
     // 1. Discover Map
     let map_cmd = nci::RfDiscoverMapCommand {
@@ -550,7 +577,7 @@ async fn test_controller_rf_discovery_and_routing() {
             },
         ],
     };
-    assert!(controller.rf_discover_map(map_cmd).await.is_ok());
+    assert!(controller.rf_discover_map(&map_cmd).is_ok());
     assert_eq!(controller.state.discover_map.len(), 2);
 
     // 2. Set Listen Mode Routing
@@ -564,10 +591,10 @@ async fn test_controller_rf_discovery_and_routing() {
             value: vec![0x04, 0x00, 0x01],
         }],
     };
-    assert!(controller.rf_set_listen_mode_routing(routing_cmd).await.is_ok());
+    assert!(controller.rf_set_listen_mode_routing(&routing_cmd).is_ok());
 
     // 3. Get Listen Mode Routing
-    assert!(controller.rf_listen_mode_routing(nci::RfGetListenModeRoutingCommand {}).await.is_ok());
+    assert!(controller.rf_listen_mode_routing(nci::RfGetListenModeRoutingCommand {}).is_ok());
 
     // 4. RF Discover
     let discover_cmd = nci::RfDiscoverCommand {
@@ -582,7 +609,7 @@ async fn test_controller_rf_discovery_and_routing() {
             },
         ],
     };
-    assert!(controller.rf_discover(discover_cmd).await.is_ok());
+    assert!(controller.rf_discover(&discover_cmd, now).is_ok());
     assert_eq!(controller.state.rf_state, RfState::Discovery);
 
     // Add poll responses to test RfDiscoverSelect
@@ -600,7 +627,7 @@ async fn test_controller_rf_discovery_and_routing() {
         rf_protocol: nci::RfProtocolType::IsoDep,
         rf_interface: nci::RfInterfaceType::IsoDep,
     };
-    assert!(controller.rf_discover_select(select_cmd).await.is_ok());
+    assert!(controller.rf_discover_select(&select_cmd, now).is_ok());
     assert_eq!(
         controller.state.rf_state,
         RfState::WaitForSelectResponse {
@@ -614,50 +641,38 @@ async fn test_controller_rf_discovery_and_routing() {
 
     // 6. RF Deactivate to Idle
     let deact_cmd = nci::RfDeactivateCommand { deactivation_type: nci::DeactivationType::IdleMode };
-    assert!(controller.rf_deactivate(deact_cmd).await.is_ok());
+    assert!(controller.rf_deactivate(&deact_cmd, now).is_ok());
     assert_eq!(controller.state.rf_state, RfState::Idle);
 }
 
-#[tokio::test]
-async fn test_controller_android_observe_mode() {
-    let (_nci_rx_writer, nci_rx_reader) = tokio::io::duplex(4096);
-    let (_nci_tx_reader, nci_tx_writer) = tokio::io::duplex(4096);
-    let (_rf_peer_tx, rf_rx) = mpsc::unbounded_channel();
-    let (rf_tx, _rf_peer_rx) = mpsc::unbounded_channel();
-
-    let mut nci_stream_pin = std::pin::pin!(nci::Reader::new(nci_rx_reader).into_stream());
-    let nci_writer = nci::Writer::new(nci_tx_writer);
-    let mut controller = Controller::new(1, nci_stream_pin.as_mut(), nci_writer, rf_rx, rf_tx);
+#[test]
+fn test_controller_android_observe_mode() {
+    let now = Instant::now();
+    let mut controller = Controller::new(1, now);
 
     // 1. Enable Observe Mode
     let observe_cmd = nci::AndroidPassiveObserveModeCommand {
         passive_observe_mode: nci::PassiveObserveMode::try_from(0x01).unwrap(),
     };
-    assert!(controller.android_passive_observe_mode(observe_cmd).await.is_ok());
+    assert!(controller.android_passive_observe_mode(&observe_cmd, now).is_ok());
     assert_eq!(controller.state.passive_observe_mode, nci::TechnologyMask::AllOn.into());
 
     // 2. Query Observe Mode
     let query_cmd = nci::AndroidQueryPassiveObserveModeCommand {};
-    assert!(controller.android_query_passive_observe_mode(query_cmd).await.is_ok());
+    assert!(controller.android_query_passive_observe_mode(&query_cmd).is_ok());
 
     // 3. Disable Observe Mode
     let disable_cmd = nci::AndroidPassiveObserveModeCommand {
         passive_observe_mode: nci::PassiveObserveMode::try_from(0x00).unwrap(),
     };
-    assert!(controller.android_passive_observe_mode(disable_cmd).await.is_ok());
+    assert!(controller.android_passive_observe_mode(&disable_cmd, now).is_ok());
     assert_eq!(controller.state.passive_observe_mode, nci::TechnologyMask::AllOff.into());
 }
 
-#[tokio::test]
-async fn test_controller_data_packet_and_credits() {
-    let (_nci_rx_writer, nci_rx_reader) = tokio::io::duplex(4096);
-    let (_nci_tx_reader, nci_tx_writer) = tokio::io::duplex(4096);
-    let (_rf_peer_tx, rf_rx) = mpsc::unbounded_channel();
-    let (rf_tx, _rf_peer_rx) = mpsc::unbounded_channel();
-
-    let mut nci_stream_pin = std::pin::pin!(nci::Reader::new(nci_rx_reader).into_stream());
-    let nci_writer = nci::Writer::new(nci_tx_writer);
-    let mut controller = Controller::new(1, nci_stream_pin.as_mut(), nci_writer, rf_rx, rf_tx);
+#[test]
+fn test_controller_data_packet_and_credits() {
+    let now = Instant::now();
+    let mut controller = Controller::new(1, now);
 
     // Put controller in PollActive state
     controller.state.rf_state = RfState::PollActive {
@@ -677,19 +692,13 @@ async fn test_controller_data_packet_and_credits() {
         power_level: 255,
         data: vec![0x00, 0xA4, 0x04, 0x00, 0x07, 0xA0, 0x00, 0x00, 0x04, 0x76, 0x09, 0x00],
     };
-    assert!(controller.data_packet(data).await.is_ok());
+    assert!(controller.data_packet(&data, now).is_ok());
 }
 
-#[tokio::test]
-async fn test_controller_receive_rf_packets() {
-    let (_nci_rx_writer, nci_rx_reader) = tokio::io::duplex(4096);
-    let (_nci_tx_reader, nci_tx_writer) = tokio::io::duplex(4096);
-    let (_rf_peer_tx, rf_rx) = mpsc::unbounded_channel();
-    let (rf_tx, _rf_peer_rx) = mpsc::unbounded_channel();
-
-    let mut nci_stream_pin = std::pin::pin!(nci::Reader::new(nci_rx_reader).into_stream());
-    let nci_writer = nci::Writer::new(nci_tx_writer);
-    let mut controller = Controller::new(1, nci_stream_pin.as_mut(), nci_writer, rf_rx, rf_tx);
+#[test]
+fn test_controller_receive_rf_packets() {
+    let now = Instant::now();
+    let mut controller = Controller::new(1, now);
 
     // 1. Controller in PollActive receives PollCommand
     controller.state.rf_state = RfState::PollActive {
@@ -710,7 +719,7 @@ async fn test_controller_receive_rf_packets() {
     }
     .try_into()
     .unwrap();
-    assert!(controller.receive_rf(poll_cmd).await.is_ok());
+    assert!(controller.receive_rf(&poll_cmd, now).is_ok());
 
     // 2. Controller in Discovery receives PollResponse
     controller.state.rf_state = RfState::Discovery;
@@ -730,7 +739,7 @@ async fn test_controller_receive_rf_packets() {
     }
     .try_into()
     .unwrap();
-    assert!(controller.receive_rf(poll_resp).await.is_ok());
+    assert!(controller.receive_rf(&poll_resp, now).is_ok());
     assert_eq!(controller.state.rf_poll_responses.len(), 1);
 
     // 3. Controller receives IsoDepT4ATSelectResponse in WaitForSelectResponse
@@ -750,7 +759,7 @@ async fn test_controller_receive_rf_packets() {
     }
     .try_into()
     .unwrap();
-    assert!(controller.receive_rf(select_resp).await.is_ok());
+    assert!(controller.receive_rf(&select_resp, now).is_ok());
     assert_eq!(
         controller.state.rf_state,
         RfState::PollActive {
@@ -763,20 +772,431 @@ async fn test_controller_receive_rf_packets() {
 
     // 4. Inactivity timeout check on PollActive triggers reset to Discovery
     assert!(controller.state.last_rf_received_time.is_some());
-    controller.state.last_rf_received_time =
-        Some(Instant::now().checked_sub(Duration::from_millis(6000)).unwrap());
-    assert!(controller.tick().await.is_ok());
+    assert!(controller.tick(now + Duration::from_millis(6000)).is_ok());
     assert_eq!(controller.state.rf_state, RfState::Discovery);
+}
+
+#[test]
+fn test_idle_controller_has_no_deadline() {
+    let controller = Controller::new(NFCC_ID, Instant::now());
+    assert_eq!(controller.next_deadline(), None);
+}
+
+#[test]
+fn test_discovery_poll_cycle_and_next_deadline() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+
+    let discover = encode(nci::RfDiscoverCommand {
+        configurations: vec![nci::DiscoverConfiguration {
+            technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+            discovery_frequency: 1,
+        }],
+    });
+    controller.handle_nci(&discover, t0).unwrap();
+    let rsp = read_nci(&mut controller);
+    assert_eq!(rsp[..2], [0x41, 0x03]);
+    assert_eq!(controller.next_deadline(), Some(t0));
+
+    // Start poll cycle: emits PollCommand and waits POLL_RESPONSE_TIMEOUT (200ms).
+    controller.tick(t0).unwrap();
+    assert!(matches!(
+        controller.drain_rf().next().unwrap().specialize().unwrap(),
+        rf::RfPacketChild::PollCommand(_)
+    ));
+    let response_deadline = t0 + POLL_RESPONSE_TIMEOUT;
+    assert_eq!(controller.next_deadline(), Some(response_deadline));
+
+    let poll_resp: rf::RfPacket = rf::NfcAPollResponse {
+        sender: PEER_ID,
+        receiver: NFCC_ID,
+        protocol: rf::Protocol::IsoDep,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: 255,
+        nfcid1: vec![0x08, 0x01, 0x02, 0x03],
+        int_protocol: 0x01,
+        bit_frame_sdd: 0x08,
+    }
+    .try_into()
+    .unwrap();
+    controller.handle_rf(&poll_resp, t0 + Duration::from_millis(10)).unwrap();
+
+    // Evaluating responses at deadline selects the single discovered peer.
+    controller.tick(response_deadline).unwrap();
+    assert!(matches!(
+        controller.drain_rf().next().unwrap().specialize().unwrap(),
+        rf::RfPacketChild::IsoDepT4ATSelectCommand(_)
+    ));
+    assert!(matches!(
+        controller.state.rf_state,
+        RfState::WaitForSelectResponse { id: PEER_ID, .. }
+    ));
+}
+
+#[test]
+fn test_empty_poll_cycle_keeps_200ms_cadence() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+
+    let discover = encode(nci::RfDiscoverCommand {
+        configurations: vec![nci::DiscoverConfiguration {
+            technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+            discovery_frequency: 1,
+        }],
+    });
+    controller.handle_nci(&discover, t0).unwrap();
+    let _rsp = read_nci(&mut controller);
+
+    controller.tick(t0).unwrap();
+    assert!(matches!(
+        controller.drain_rf().next().unwrap().specialize().unwrap(),
+        rf::RfPacketChild::PollCommand(_)
+    ));
+    let first_end = t0 + POLL_RESPONSE_TIMEOUT;
+    assert_eq!(controller.next_deadline(), Some(first_end));
+
+    // With no poll responses, the next 200ms poll cycle is due immediately at t0 + 200ms.
+    controller.tick(first_end).unwrap();
+    assert_no_rf_packet(&mut controller);
+    assert_eq!(controller.next_deadline(), Some(first_end));
+
+    controller.tick(first_end).unwrap();
+    assert!(matches!(
+        controller.drain_rf().next().unwrap().specialize().unwrap(),
+        rf::RfPacketChild::PollCommand(_)
+    ));
+    assert_eq!(controller.next_deadline(), Some(first_end + POLL_RESPONSE_TIMEOUT));
+}
+
+#[test]
+fn test_rf_inactivity_deadline_deactivates_and_clears() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+
+    controller
+        .handle_rf(
+            &rf::IsoDepT4ATSelectCommand {
+                sender: PEER_ID,
+                receiver: NFCC_ID,
+                bitrate: rf::BitRate::BitRate106KbitS,
+                power_level: 255,
+                param: 0x80,
+            }
+            .try_into()
+            .unwrap(),
+            t0,
+        )
+        .unwrap();
+    while controller.drain_nci().next().is_some() {}
+    while controller.drain_rf().next().is_some() {}
+
+    let inactivity_deadline = t0 + RF_INACTIVITY_TIMEOUT;
+    assert_eq!(controller.next_deadline(), Some(inactivity_deadline));
+
+    controller.tick(inactivity_deadline).unwrap();
+    assert_eq!(controller.state.rf_state, RfState::Discovery);
+    assert_eq!(controller.next_deadline(), None);
+    let ntf = read_nci(&mut controller);
+    assert_eq!(ntf[..2], [0x61, 0x06]);
+    assert_eq!(ntf[4], u8::from(nci::DeactivationReason::RfLinkLoss));
+}
+
+#[test]
+fn test_field_on_inactivity_clears_field_and_deadline() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.config_parameters.set(nci::ConfigParameterId::RfFieldInfo, &[1]).unwrap();
+
+    controller
+        .handle_rf(
+            &rf::FieldInfo {
+                sender: PEER_ID,
+                receiver: NFCC_ID,
+                technology: rf::Technology::NfcA,
+                protocol: rf::Protocol::Undetermined,
+                bitrate: rf::BitRate::BitRate106KbitS,
+                power_level: 255,
+                field_status: rf::FieldStatus::FieldOn,
+            }
+            .try_into()
+            .unwrap(),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(read_nci(&mut controller)[..2], [0x61, 0x07]);
+    let deadline = t0 + RF_INACTIVITY_TIMEOUT;
+    assert_eq!(controller.next_deadline(), Some(deadline));
+
+    controller.tick(deadline).unwrap();
+    assert_eq!(controller.state.remote_field_status, rf::FieldStatus::FieldOff);
+    assert_eq!(controller.next_deadline(), None);
+    assert_eq!(read_nci(&mut controller)[..2], [0x61, 0x07]);
+}
+
+#[test]
+fn test_core_reset_preserves_field_inactivity_deadline() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.config_parameters.set(nci::ConfigParameterId::RfFieldInfo, &[1]).unwrap();
+
+    controller
+        .handle_rf(
+            &rf::FieldInfo {
+                sender: PEER_ID,
+                receiver: NFCC_ID,
+                technology: rf::Technology::NfcA,
+                protocol: rf::Protocol::Undetermined,
+                bitrate: rf::BitRate::BitRate106KbitS,
+                power_level: 255,
+                field_status: rf::FieldStatus::FieldOn,
+            }
+            .try_into()
+            .unwrap(),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(read_nci(&mut controller)[..2], [0x61, 0x07]);
+
+    controller
+        .handle_nci(&encode(nci::CoreResetCommand { reset_type: nci::ResetType::KeepConfig }), t0)
+        .unwrap();
+    assert_eq!(read_nci(&mut controller)[..2], [0x40, 0x00]);
+    assert_eq!(read_nci(&mut controller)[..2], [0x60, 0x00]);
+
+    let deadline = t0 + RF_INACTIVITY_TIMEOUT;
+    assert_eq!(controller.next_deadline(), Some(deadline));
+
+    controller.tick(deadline).unwrap();
+    assert_eq!(controller.state.remote_field_status, rf::FieldStatus::FieldOff);
+    assert_eq!(controller.next_deadline(), None);
+    assert_eq!(read_nci(&mut controller)[..2], [0x61, 0x07]);
+}
+
+#[test]
+fn test_exit_frame_default_timeout_and_resumed_notification() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+
+    controller
+        .handle_nci(
+            &encode(nci::AndroidPassiveObserveModeCommand {
+                passive_observe_mode: nci::PassiveObserveMode::try_from(0x01).unwrap(),
+            }),
+            t0,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+
+    controller
+        .handle_rf(
+            &rf::PollCommand {
+                sender: PEER_ID,
+                receiver: u16::MAX,
+                technology: rf::Technology::NfcA,
+                protocol: rf::Protocol::Undetermined,
+                bitrate: rf::BitRate::BitRate106KbitS,
+                power_level: 255,
+                format: rf::PollingFrameFormat::Short,
+                payload: vec![0x52],
+            }
+            .try_into()
+            .unwrap(),
+            t0,
+        )
+        .unwrap();
+    while controller.drain_nci().next().is_some() {}
+
+    let resume_at = t0 + DEFAULT_EXIT_FRAME_TIMEOUT;
+    assert_eq!(controller.next_deadline(), Some(resume_at));
+
+    controller.tick(resume_at).unwrap();
+    assert_eq!(controller.state.passive_observe_mode, nci::TechnologyMask::AllOn.into());
+    assert_eq!(controller.next_deadline(), Some(t0 + RF_INACTIVITY_TIMEOUT));
+    assert_eq!(read_nci(&mut controller)[..2], [0x6f, 0x0c]);
+
+    controller.tick(t0 + RF_INACTIVITY_TIMEOUT).unwrap();
+    assert_eq!(controller.next_deadline(), None);
+}
+
+#[test]
+fn test_wait_for_host_select_delayed_select_refreshes_inactivity_timer() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+
+    controller.tick(t0).unwrap();
+    while controller.drain_rf().next().is_some() {}
+
+    let make_poll_resp = |sender: u16| -> rf::RfPacket {
+        rf::NfcAPollResponse {
+            sender,
+            receiver: NFCC_ID,
+            protocol: rf::Protocol::IsoDep,
+            bitrate: rf::BitRate::BitRate106KbitS,
+            power_level: 255,
+            nfcid1: vec![0x08, 0x01, 0x02, u8::try_from(sender).unwrap()],
+            int_protocol: 0x01,
+            bit_frame_sdd: 0x08,
+        }
+        .try_into()
+        .unwrap()
+    };
+    let rx_time = t0 + Duration::from_millis(10);
+    controller.handle_rf(&make_poll_resp(PEER_ID), rx_time).unwrap();
+    controller.handle_rf(&make_poll_resp(PEER_ID + 1), rx_time).unwrap();
+
+    controller.tick(t0 + POLL_RESPONSE_TIMEOUT).unwrap();
+    assert_eq!(controller.state.rf_state, RfState::WaitForHostSelect);
+    assert_eq!(controller.next_deadline(), None);
+    while controller.drain_nci().next().is_some() {}
+
+    // Selecting more than 5s after the poll responses must start a fresh 5s window.
+    let select_time = t0 + Duration::from_secs(6);
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverSelectCommand {
+                rf_discovery_id: nci::RfDiscoveryId::from_index(0),
+                rf_protocol: nci::RfProtocolType::IsoDep,
+                rf_interface: nci::RfInterfaceType::IsoDep,
+            }),
+            select_time,
+        )
+        .unwrap();
+    while controller.drain_nci().next().is_some() {}
+    while controller.drain_rf().next().is_some() {}
+
+    assert_eq!(controller.next_deadline(), Some(select_time + RF_INACTIVITY_TIMEOUT));
+    controller.tick(select_time).unwrap();
+    assert!(matches!(controller.state.rf_state, RfState::WaitForSelectResponse { .. }));
+
+    controller.tick(select_time + RF_INACTIVITY_TIMEOUT).unwrap();
+    assert_eq!(controller.state.rf_state, RfState::Discovery);
+}
+
+#[test]
+fn test_sleep_mode_reselect_arms_inactivity_timer() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+        discovery_frequency: 1,
+    }];
+    controller.state.rf_poll_responses.push(RfPollResponse {
+        id: PEER_ID,
+        rf_protocol: rf::Protocol::IsoDep,
+        rf_technology: rf::Technology::NfcA,
+        rf_technology_specific_parameters: vec![0x20],
+    });
+    controller.state.rf_state = ISO_DEP_POLL;
+    controller.state.last_rf_received_time = Some(t0);
+
+    let deact_time = t0 + Duration::from_millis(10);
+    controller
+        .handle_nci(
+            &encode(nci::RfDeactivateCommand {
+                deactivation_type: nci::DeactivationType::SleepMode,
+            }),
+            deact_time,
+        )
+        .unwrap();
+    assert_eq!(controller.state.rf_state, RfState::WaitForHostSelect);
+    assert_eq!(controller.next_deadline(), None);
+    while controller.drain_nci().next().is_some() {}
+    while controller.drain_rf().next().is_some() {}
+
+    let select_time = t0 + Duration::from_millis(20);
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverSelectCommand {
+                rf_discovery_id: nci::RfDiscoveryId::from_index(0),
+                rf_protocol: nci::RfProtocolType::IsoDep,
+                rf_interface: nci::RfInterfaceType::IsoDep,
+            }),
+            select_time,
+        )
+        .unwrap();
+    assert!(matches!(controller.state.rf_state, RfState::WaitForSelectResponse { .. }));
+    assert_eq!(controller.next_deadline(), Some(select_time + RF_INACTIVITY_TIMEOUT));
+}
+
+#[test]
+fn test_observe_mode_suspends_and_resumes_poll_timer() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![
+                    nci::DiscoverConfiguration {
+                        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                        discovery_frequency: 1,
+                    },
+                    nci::DiscoverConfiguration {
+                        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+                        discovery_frequency: 1,
+                    },
+                ],
+            }),
+            t0,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+    assert_eq!(controller.next_deadline(), Some(t0));
+
+    let t1 = t0 + Duration::from_millis(50);
+    controller
+        .handle_nci(
+            &encode(nci::AndroidPassiveObserveModeCommand {
+                passive_observe_mode: nci::PassiveObserveMode::try_from(0x01).unwrap(),
+            }),
+            t1,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+    assert_eq!(controller.next_deadline(), None);
+
+    let t2 = t0 + Duration::from_millis(100);
+    controller
+        .handle_nci(
+            &encode(nci::AndroidPassiveObserveModeCommand {
+                passive_observe_mode: nci::PassiveObserveMode::Disable,
+            }),
+            t2,
+        )
+        .unwrap();
+    let _rsp = read_nci(&mut controller);
+    assert_eq!(controller.next_deadline(), Some(t2));
 }
 
 // NCI segmentation and credit based flow control.
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::mpsc::error::TryRecvError;
-
-/// Bound on each test scenario, so that a credit deadlock fails the test
-/// instead of hanging it.
-const TIMEOUT: Duration = Duration::from_secs(2);
 const NFCC_ID: u16 = 1;
 const PEER_ID: u16 = 2;
 
@@ -804,85 +1224,61 @@ const ISO_DEP_LISTEN: RfState = RfState::ListenActive {
     rf_protocol: rf::Protocol::IsoDep,
 };
 
-/// The Device Host and the remote RF endpoint connected to the tested
-/// controller.
+/// Test clock helper for driving synchronous controller tests.
 struct Peers {
-    nci_tx: DuplexStream,
-    nci_rx: DuplexStream,
-    rf_tx: mpsc::UnboundedSender<rf::RfPacket>,
-    rf_rx: mpsc::UnboundedReceiver<rf::RfPacket>,
+    now: Instant,
 }
 
-/// Create a controller connected to the returned peers.
-fn setup() -> (Peers, Controller<'static>) {
-    let (host_nci_tx, nfcc_nci_rx) = tokio::io::duplex(4096);
-    let (nfcc_nci_tx, host_nci_rx) = tokio::io::duplex(4096);
-    let (peer_rf_tx, nfcc_rf_rx) = mpsc::unbounded_channel();
-    let (nfcc_rf_tx, peer_rf_rx) = mpsc::unbounded_channel();
-    // The controller borrows the NCI stream; leak it to keep the setup
-    // in one function.
-    let nci_stream = Box::leak(Box::new(Box::pin(nci::Reader::new(nfcc_nci_rx).into_stream())));
-    let nfcc = Controller::new(
-        NFCC_ID,
-        nci_stream.as_mut(),
-        nci::Writer::new(nfcc_nci_tx),
-        nfcc_rf_rx,
-        nfcc_rf_tx,
-    );
-    let peers =
-        Peers { nci_tx: host_nci_tx, nci_rx: host_nci_rx, rf_tx: peer_rf_tx, rf_rx: peer_rf_rx };
-    (peers, nfcc)
+/// Create a controller paired with a test clock helper.
+fn setup() -> (Peers, Controller) {
+    let now = Instant::now();
+    (Peers { now }, Controller::new(NFCC_ID, now))
+}
+
+/// Pop one packet segment queued by `nfcc` for the DH.
+fn read_nci(nfcc: &mut Controller) -> Vec<u8> {
+    nfcc.drain_nci().next().unwrap()
+}
+
+/// Read the payload of the next data packet sent to the RF endpoint.
+fn read_rf_data(nfcc: &mut Controller) -> Vec<u8> {
+    match nfcc.drain_rf().next().unwrap().specialize().unwrap() {
+        rf::RfPacketChild::Data(data) => {
+            assert_eq!(data.sender(), NFCC_ID);
+            assert_eq!(data.receiver(), PEER_ID);
+            data.data().clone()
+        }
+        packet => panic!("unexpected RF packet {packet:?}"),
+    }
+}
+
+fn assert_no_rf_packet(nfcc: &mut Controller) {
+    assert_eq!(nfcc.drain_rf().next(), None);
 }
 
 impl Peers {
-    /// Write raw bytes to the NCI transport of the controller.
-    async fn write_nci(&mut self, bytes: &[u8]) {
-        self.nci_tx.write_all(bytes).await.unwrap();
+    /// Feed one NCI segment into `nfcc`.
+    fn write_nci(&self, nfcc: &mut Controller, bytes: &[u8]) {
+        nfcc.handle_nci(bytes, self.now).unwrap();
     }
 
     /// Write one segment of a data packet on the static RF connection.
-    async fn write_rf_data(&mut self, pbf: u8, payload: &[u8]) {
-        self.write_nci(&[pbf, 0x00, u8::try_from(payload.len()).unwrap()]).await;
-        self.write_nci(payload).await;
-    }
-
-    /// Read one packet segment from the NCI transport of the controller.
-    async fn read_nci(&mut self) -> Vec<u8> {
-        let mut segment = vec![0; 3];
-        self.nci_rx.read_exact(&mut segment).await.unwrap();
-        let mut payload = vec![0; usize::from(segment[2])];
-        self.nci_rx.read_exact(&mut payload).await.unwrap();
-        segment.extend(payload);
-        segment
+    fn write_rf_data(&self, nfcc: &mut Controller, pbf: u8, payload: &[u8]) {
+        let segment = [&[pbf, 0x00, u8::try_from(payload.len()).unwrap()], payload].concat();
+        self.write_nci(nfcc, &segment);
     }
 
     /// Send a control command, and check that the response is the next
     /// packet sent by the controller.
-    async fn get_config(&mut self) -> Vec<u8> {
-        self.write_nci(&GET_CONFIG).await;
-        let response = self.read_nci().await;
+    fn get_config(&self, nfcc: &mut Controller) -> Vec<u8> {
+        self.write_nci(nfcc, &GET_CONFIG);
+        let response = read_nci(nfcc);
         assert_eq!(response[..2], [0x40, 0x03], "expected CORE_GET_CONFIG_RSP");
         response
     }
 
-    /// Read the payload of the next data packet sent to the RF endpoint.
-    async fn read_rf_data(&mut self) -> Vec<u8> {
-        match self.rf_rx.recv().await.unwrap().specialize().unwrap() {
-            rf::RfPacketChild::Data(data) => {
-                assert_eq!(data.sender(), NFCC_ID);
-                assert_eq!(data.receiver(), PEER_ID);
-                data.data().clone()
-            }
-            packet => panic!("unexpected RF packet {packet:?}"),
-        }
-    }
-
-    fn assert_no_rf_packet(&mut self) {
-        assert_eq!(self.rf_rx.try_recv().err(), Some(TryRecvError::Empty));
-    }
-
     /// Select the controller as an ISO-DEP listener.
-    async fn activate_listen(&mut self) {
+    fn activate_listen(&self, nfcc: &mut Controller) {
         let select: rf::RfPacket = rf::IsoDepT4ATSelectCommand {
             sender: PEER_ID,
             receiver: NFCC_ID,
@@ -892,167 +1288,144 @@ impl Peers {
         }
         .try_into()
         .unwrap();
-        self.rf_tx.send(select).unwrap();
-        let activated = self.read_nci().await;
+        nfcc.handle_rf(&select, self.now).unwrap();
+        let activated = read_nci(nfcc);
         assert_eq!(activated[..2], [0x61, 0x05], "expected RF_INTF_ACTIVATED_NTF");
         assert_eq!(activated[8], 1, "initial number of credits");
         assert!(matches!(
-            self.rf_rx.recv().await.unwrap().specialize().unwrap(),
+            nfcc.drain_rf().next().unwrap().specialize().unwrap(),
             rf::RfPacketChild::IsoDepT4ATSelectResponse(_)
         ));
     }
 }
 
-/// Run the controller until the test scenario completes.
-async fn run(nfcc: &mut Controller<'_>, scenario: impl Future<Output = ()>) {
-    nfcc.run_until(time::timeout(TIMEOUT, scenario))
-        .await
-        .unwrap()
-        .expect("timeout: the controller did not send the expected packets");
-}
-
 /// Send a data packet split in `segment_count` segments on the static RF
 /// connection. Each segment must be credited as soon as it is received,
 /// and the payload must be forwarded once, when complete.
-async fn test_segmented_rf_data(rf_state: RfState, segment_count: usize) {
-    let (mut peers, mut nfcc) = setup();
+fn test_segmented_rf_data(rf_state: RfState, segment_count: usize) {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = rf_state;
 
-    run(&mut nfcc, async {
-        let mut payload = vec![];
-        for index in 1..segment_count {
-            let segment = [u8::try_from(index).unwrap(); 255];
-            peers.write_rf_data(INCOMPLETE, &segment).await;
-            assert_eq!(peers.read_nci().await, RF_CREDIT);
-            peers.assert_no_rf_packet();
-            payload.extend(segment);
-        }
-
-        let segment = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5];
-        peers.write_rf_data(FINAL, &segment).await;
+    let mut payload = vec![];
+    for index in 1..segment_count {
+        let segment = [u8::try_from(index).unwrap(); 255];
+        peers.write_rf_data(&mut nfcc, INCOMPLETE, &segment);
+        assert_eq!(read_nci(&mut nfcc), RF_CREDIT);
+        assert_no_rf_packet(&mut nfcc);
         payload.extend(segment);
+    }
 
-        assert_eq!(peers.read_rf_data().await, payload);
-        assert_eq!(peers.read_nci().await, RF_CREDIT);
+    let segment = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5];
+    peers.write_rf_data(&mut nfcc, FINAL, &segment);
+    payload.extend(segment);
 
-        // No other credit or RF packet is pending.
-        peers.get_config().await;
-        peers.assert_no_rf_packet();
-    })
-    .await;
+    assert_eq!(read_rf_data(&mut nfcc), payload);
+    assert_eq!(read_nci(&mut nfcc), RF_CREDIT);
+
+    // No other credit or RF packet is pending.
+    peers.get_config(&mut nfcc);
+    assert_no_rf_packet(&mut nfcc);
 }
 
-#[tokio::test]
-async fn test_rf_data_2_segments_poll() {
-    test_segmented_rf_data(ISO_DEP_POLL, 2).await;
+#[test]
+fn test_rf_data_2_segments_poll() {
+    test_segmented_rf_data(ISO_DEP_POLL, 2);
 }
 
-#[tokio::test]
-async fn test_rf_data_3_segments_poll() {
-    test_segmented_rf_data(ISO_DEP_POLL, 3).await;
+#[test]
+fn test_rf_data_3_segments_poll() {
+    test_segmented_rf_data(ISO_DEP_POLL, 3);
 }
 
-#[tokio::test]
-async fn test_rf_data_2_segments_listen() {
-    test_segmented_rf_data(ISO_DEP_LISTEN, 2).await;
+#[test]
+fn test_rf_data_2_segments_listen() {
+    test_segmented_rf_data(ISO_DEP_LISTEN, 2);
 }
 
-#[tokio::test]
-async fn test_rf_data_3_segments_listen() {
-    test_segmented_rf_data(ISO_DEP_LISTEN, 3).await;
+#[test]
+fn test_rf_data_3_segments_listen() {
+    test_segmented_rf_data(ISO_DEP_LISTEN, 3);
 }
 
-#[tokio::test]
-async fn test_rf_data_interleaved_with_control_command() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_rf_data_interleaved_with_control_command() {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = ISO_DEP_POLL;
 
-    run(&mut nfcc, async {
-        let expected_response = peers.get_config().await;
+    let expected_response = peers.get_config(&mut nfcc);
 
-        peers.write_rf_data(INCOMPLETE, &[0xa5; 255]).await;
-        assert_eq!(peers.read_nci().await, RF_CREDIT);
+    peers.write_rf_data(&mut nfcc, INCOMPLETE, &[0xa5; 255]);
+    assert_eq!(read_nci(&mut nfcc), RF_CREDIT);
 
-        assert_eq!(peers.get_config().await, expected_response);
-        peers.assert_no_rf_packet();
+    assert_eq!(peers.get_config(&mut nfcc), expected_response);
+    assert_no_rf_packet(&mut nfcc);
 
-        peers.write_rf_data(FINAL, &[0x5a; 6]).await;
-        assert_eq!(peers.read_rf_data().await, [[0xa5; 255].as_slice(), &[0x5a; 6]].concat());
-        assert_eq!(peers.read_nci().await, RF_CREDIT);
-    })
-    .await;
+    peers.write_rf_data(&mut nfcc, FINAL, &[0x5a; 6]);
+    assert_eq!(read_rf_data(&mut nfcc), [[0xa5; 255].as_slice(), &[0x5a; 6]].concat());
+    assert_eq!(read_nci(&mut nfcc), RF_CREDIT);
 }
 
 /// Abort a segmented data packet with `command`, activate the RF interface
 /// again, and check that the next data packet does not include the payload
 /// of the aborted packet.
-async fn test_aborted_rf_data(command: &[u8], response_count: usize) {
+fn test_aborted_rf_data(command: &[u8], response_count: usize) {
     let listen_configuration = vec![nci::DiscoverConfiguration {
         technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
         discovery_frequency: 1,
     }];
-    let (mut peers, mut nfcc) = setup();
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = RfState::Discovery;
     nfcc.state.discover_configuration = listen_configuration.clone();
 
-    run(&mut nfcc, async {
-        peers.activate_listen().await;
-        peers.write_rf_data(INCOMPLETE, &[0xa5; 255]).await;
-        assert_eq!(peers.read_nci().await, RF_CREDIT);
+    peers.activate_listen(&mut nfcc);
+    peers.write_rf_data(&mut nfcc, INCOMPLETE, &[0xa5; 255]);
+    assert_eq!(read_nci(&mut nfcc), RF_CREDIT);
 
-        peers.write_nci(command).await;
-        for _ in 0..response_count {
-            let response = peers.read_nci().await;
-            assert_eq!(response[1], command[1], "unexpected opcode");
-        }
-    })
-    .await;
+    peers.write_nci(&mut nfcc, command);
+    for _ in 0..response_count {
+        let response = read_nci(&mut nfcc);
+        assert_eq!(response[1], command[1], "unexpected opcode");
+    }
 
     assert!(!matches!(nfcc.state.rf_state, RfState::ListenActive { .. }));
     nfcc.state.rf_state = RfState::Discovery;
     nfcc.state.discover_configuration = listen_configuration;
 
-    run(&mut nfcc, async {
-        peers.activate_listen().await;
-        peers.write_rf_data(FINAL, &[1, 2, 3]).await;
-        assert_eq!(peers.read_rf_data().await, [1, 2, 3]);
-        assert_eq!(peers.read_nci().await, RF_CREDIT);
-        peers.assert_no_rf_packet();
-    })
-    .await;
+    peers.activate_listen(&mut nfcc);
+    peers.write_rf_data(&mut nfcc, FINAL, &[1, 2, 3]);
+    assert_eq!(read_rf_data(&mut nfcc), [1, 2, 3]);
+    assert_eq!(read_nci(&mut nfcc), RF_CREDIT);
+    assert_no_rf_packet(&mut nfcc);
 }
 
-#[tokio::test]
-async fn test_rf_data_aborted_by_deactivate() {
+#[test]
+fn test_rf_data_aborted_by_deactivate() {
     // RF_DEACTIVATE_CMD(Discovery), answered with RF_DEACTIVATE_RSP and
     // RF_DEACTIVATE_NTF.
-    test_aborted_rf_data(&[0x21, 0x06, 0x01, 0x03], 2).await;
+    test_aborted_rf_data(&[0x21, 0x06, 0x01, 0x03], 2);
 }
 
-#[tokio::test]
-async fn test_rf_data_aborted_by_reset() {
+#[test]
+fn test_rf_data_aborted_by_reset() {
     // CORE_RESET_CMD(KeepConfig), answered with CORE_RESET_RSP and
     // CORE_RESET_NTF.
-    test_aborted_rf_data(&[0x20, 0x00, 0x01, 0x00], 2).await;
+    test_aborted_rf_data(&[0x20, 0x00, 0x01, 0x00], 2);
 }
 
-#[tokio::test]
-async fn test_segmented_control_command() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_segmented_control_command() {
+    let (peers, mut nfcc) = setup();
 
-    run(&mut nfcc, async {
-        let expected_response = peers.get_config().await;
-        assert_eq!(expected_response[3], 0x00, "expected STATUS_OK");
-        assert_eq!(expected_response[4], 2, "expected two parameters");
+    let expected_response = peers.get_config(&mut nfcc);
+    assert_eq!(expected_response[3], 0x00, "expected STATUS_OK");
+    assert_eq!(expected_response[4], 2, "expected two parameters");
 
-        peers.write_nci(&GET_CONFIG_SEGMENT_1).await;
-        peers.write_nci(&GET_CONFIG_SEGMENT_2).await;
-        assert_eq!(peers.read_nci().await, expected_response);
+    peers.write_nci(&mut nfcc, &GET_CONFIG_SEGMENT_1);
+    peers.write_nci(&mut nfcc, &GET_CONFIG_SEGMENT_2);
+    assert_eq!(read_nci(&mut nfcc), expected_response);
 
-        // No credit is pending.
-        assert_eq!(peers.get_config().await, expected_response);
-    })
-    .await;
+    // No credit is pending.
+    assert_eq!(peers.get_config(&mut nfcc), expected_response);
 }
 
 #[test]
@@ -1161,43 +1534,46 @@ fn routing_response(routing_entries: &[nci::ListenModeRoutingEntry]) -> Vec<u8> 
 }
 
 impl Peers {
-    async fn set_routing(
-        &mut self,
+    fn set_routing(
+        &self,
+        nfcc: &mut Controller,
         more_to_follow: u8,
         routing_entries: &[nci::ListenModeRoutingEntry],
     ) {
-        self.write_nci(&encode(nci::RfSetListenModeRoutingCommand {
-            more_to_follow,
-            routing_entries: routing_entries.to_vec(),
-        }))
-        .await;
+        self.write_nci(
+            nfcc,
+            &encode(nci::RfSetListenModeRoutingCommand {
+                more_to_follow,
+                routing_entries: routing_entries.to_vec(),
+            }),
+        );
         assert_eq!(
-            self.read_nci().await,
+            read_nci(nfcc),
             encode(nci::RfSetListenModeRoutingResponse { status: nci::Status::Ok })
         );
     }
 
-    async fn get_routing(&mut self) -> Vec<u8> {
-        self.write_nci(&encode(nci::RfGetListenModeRoutingCommand {})).await;
-        self.read_nci().await
+    fn get_routing(&self, nfcc: &mut Controller) -> Vec<u8> {
+        self.write_nci(nfcc, &encode(nci::RfGetListenModeRoutingCommand {}));
+        read_nci(nfcc)
     }
 
-    async fn set_power_sub_state(&mut self, power_state: nci::PowerState) {
-        self.write_nci(&encode(nci::CoreSetPowerSubStateCommand { power_state })).await;
+    fn set_power_sub_state(&self, nfcc: &mut Controller, power_state: nci::PowerState) {
+        self.write_nci(nfcc, &encode(nci::CoreSetPowerSubStateCommand { power_state }));
         assert_eq!(
-            self.read_nci().await,
+            read_nci(nfcc),
             encode(nci::CoreSetPowerSubStateResponse { status: nci::Status::Ok })
         );
     }
 
-    async fn core_reset(&mut self, reset_type: nci::ResetType) {
-        self.write_nci(&encode(nci::CoreResetCommand { reset_type })).await;
-        assert_eq!(self.read_nci().await[..2], [0x40, 0x00]);
-        assert_eq!(self.read_nci().await[..2], [0x60, 0x00]);
+    fn core_reset(&self, nfcc: &mut Controller, reset_type: nci::ResetType) {
+        self.write_nci(nfcc, &encode(nci::CoreResetCommand { reset_type }));
+        assert_eq!(read_nci(nfcc)[..2], [0x40, 0x00]);
+        assert_eq!(read_nci(nfcc)[..2], [0x60, 0x00]);
     }
 
     /// Send an ISO-DEP frame from the RF endpoint to the controller.
-    fn send_rf_data(&mut self, data: &[u8]) {
+    fn send_rf_data(&self, nfcc: &mut Controller, data: &[u8]) {
         let packet: rf::RfPacket = rf::Data {
             sender: PEER_ID,
             receiver: NFCC_ID,
@@ -1209,213 +1585,181 @@ impl Peers {
         }
         .try_into()
         .unwrap();
-        self.rf_tx.send(packet).unwrap();
+        nfcc.handle_rf(&packet, self.now).unwrap();
     }
 
     /// Send `apdu` from the RF endpoint, and check that the DH receives it
     /// and that the controller does not answer it.
-    async fn expect_forwarded(&mut self, apdu: &[u8]) {
-        self.send_rf_data(apdu);
+    fn expect_forwarded(&self, nfcc: &mut Controller, apdu: &[u8]) {
+        self.send_rf_data(nfcc, apdu);
         assert_eq!(
-            self.read_nci().await,
+            read_nci(nfcc),
             [&[0x00, 0x00, u8::try_from(apdu.len()).unwrap()], apdu].concat()
         );
-        self.assert_no_rf_packet();
+        assert_no_rf_packet(nfcc);
     }
 
     /// Send `data` from the RF endpoint, and check that the controller
     /// answers it with `response` without sending anything to the DH.
-    async fn expect_answered(&mut self, data: &[u8], response: &[u8]) {
-        self.send_rf_data(data);
-        assert_eq!(self.read_rf_data().await, response);
+    fn expect_answered(&self, nfcc: &mut Controller, data: &[u8], response: &[u8]) {
+        self.send_rf_data(nfcc, data);
+        assert_eq!(read_rf_data(nfcc), response);
         // The next packet received by the DH is the response to its
         // command.
-        self.get_config().await;
+        self.get_config(nfcc);
     }
 }
 
-#[tokio::test]
-async fn test_listen_mode_routing_roundtrip() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_listen_mode_routing_roundtrip() {
+    let (peers, mut nfcc) = setup();
     let first = [aid_entry(DH_ROUTE, &NDEF_AID), aid_entry(DH_ROUTE, &GESTURE_EXCHANGE_AID)];
     let second = [iso_dep_entry(DH_ROUTE, SWITCHED_ON)];
 
-    run(&mut nfcc, async {
-        assert_eq!(peers.get_routing().await, routing_response(&[]));
+    assert_eq!(peers.get_routing(&mut nfcc), routing_response(&[]));
 
-        // The table is not replaced until the last command is received.
-        peers.set_routing(1, &first).await;
-        assert_eq!(peers.get_routing().await, routing_response(&[]));
-        peers.set_routing(0, &second).await;
-        assert_eq!(
-            peers.get_routing().await,
-            routing_response(&[first.as_slice(), &second].concat())
-        );
+    // The table is not replaced until the last command is received.
+    peers.set_routing(&mut nfcc, 1, &first);
+    assert_eq!(peers.get_routing(&mut nfcc), routing_response(&[]));
+    peers.set_routing(&mut nfcc, 0, &second);
+    assert_eq!(
+        peers.get_routing(&mut nfcc),
+        routing_response(&[first.as_slice(), &second].concat())
+    );
 
-        // A new table replaces the previous one.
-        peers.set_routing(0, &second).await;
-        assert_eq!(peers.get_routing().await, routing_response(&second));
-    })
-    .await;
+    // A new table replaces the previous one.
+    peers.set_routing(&mut nfcc, 0, &second);
+    assert_eq!(peers.get_routing(&mut nfcc), routing_response(&second));
 }
 
-#[tokio::test]
-async fn test_listen_mode_routing_rejects_oversized_table() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_listen_mode_routing_rejects_oversized_table() {
+    let (peers, mut nfcc) = setup();
     let batch = vec![aid_entry(DH_ROUTE, &[0xA0; 16]); 10];
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, &[aid_entry(DH_ROUTE, &NDEF_AID)]).await;
+    peers.set_routing(&mut nfcc, 0, &[aid_entry(DH_ROUTE, &NDEF_AID)]);
 
-        // 20 entries * 20 encoded bytes = 400 bytes <= 512; adding 6 more pushes over 512.
-        peers.set_routing(1, &batch).await;
-        peers.set_routing(1, &batch).await;
-        peers
-            .write_nci(&encode(nci::RfSetListenModeRoutingCommand {
-                more_to_follow: 0,
-                routing_entries: batch[..6].to_vec(),
-            }))
-            .await;
-        assert_eq!(
-            peers.read_nci().await,
-            encode(nci::RfSetListenModeRoutingResponse { status: nci::Status::Failed })
-        );
-        assert_eq!(peers.get_routing().await, routing_response(&[]));
-    })
-    .await;
+    // 20 entries * 20 encoded bytes = 400 bytes <= 512; adding 6 more pushes over 512.
+    peers.set_routing(&mut nfcc, 1, &batch);
+    peers.set_routing(&mut nfcc, 1, &batch);
+    peers.write_nci(
+        &mut nfcc,
+        &encode(nci::RfSetListenModeRoutingCommand {
+            more_to_follow: 0,
+            routing_entries: batch[..6].to_vec(),
+        }),
+    );
+    assert_eq!(
+        read_nci(&mut nfcc),
+        encode(nci::RfSetListenModeRoutingResponse { status: nci::Status::Failed })
+    );
+    assert_eq!(peers.get_routing(&mut nfcc), routing_response(&[]));
 }
 
 /// A Type 4 Tag session routed to the DH: the SELECT AID command and the
 /// commands that follow it are all sent to the DH.
-async fn test_ndef_session_forwarded(routing_table: &[nci::ListenModeRoutingEntry]) {
-    let (mut peers, mut nfcc) = setup();
+fn test_ndef_session_forwarded(routing_table: &[nci::ListenModeRoutingEntry]) {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = ISO_DEP_LISTEN;
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, routing_table).await;
-        peers.expect_forwarded(&select(&NDEF_AID)).await;
-        peers.expect_forwarded(&SELECT_FILE).await;
-        peers.expect_forwarded(&READ_BINARY).await;
-    })
-    .await;
+    peers.set_routing(&mut nfcc, 0, routing_table);
+    peers.expect_forwarded(&mut nfcc, &select(&NDEF_AID));
+    peers.expect_forwarded(&mut nfcc, &SELECT_FILE);
+    peers.expect_forwarded(&mut nfcc, &READ_BINARY);
 }
 
-#[tokio::test]
-async fn test_ndef_session_forwarded_with_aid_route() {
-    test_ndef_session_forwarded(&[aid_entry(DH_ROUTE, &NDEF_AID)]).await;
+#[test]
+fn test_ndef_session_forwarded_with_aid_route() {
+    test_ndef_session_forwarded(&[aid_entry(DH_ROUTE, &NDEF_AID)]);
 }
 
-#[tokio::test]
-async fn test_ndef_session_forwarded_with_iso_dep_route() {
-    test_ndef_session_forwarded(&[iso_dep_entry(DH_ROUTE, SWITCHED_ON)]).await;
+#[test]
+fn test_ndef_session_forwarded_with_iso_dep_route() {
+    test_ndef_session_forwarded(&[iso_dep_entry(DH_ROUTE, SWITCHED_ON)]);
 }
 
-#[tokio::test]
-async fn test_gesture_exchange_forwarded() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_gesture_exchange_forwarded() {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = ISO_DEP_LISTEN;
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, &[aid_entry(DH_ROUTE, &GESTURE_EXCHANGE_AID)]).await;
-        peers.expect_forwarded(&select(&GESTURE_EXCHANGE_AID)).await;
-    })
-    .await;
+    peers.set_routing(&mut nfcc, 0, &[aid_entry(DH_ROUTE, &GESTURE_EXCHANGE_AID)]);
+    peers.expect_forwarded(&mut nfcc, &select(&GESTURE_EXCHANGE_AID));
 }
 
-#[tokio::test]
-async fn test_unrouted_select_aid_without_routing_table() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_unrouted_select_aid_without_routing_table() {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = ISO_DEP_LISTEN;
 
-    run(&mut nfcc, async {
-        peers.expect_answered(&select(&NDEF_AID), &NOT_FOUND).await;
-    })
-    .await;
+    peers.expect_answered(&mut nfcc, &select(&NDEF_AID), &NOT_FOUND);
 
     assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
 }
 
-#[tokio::test]
-async fn test_unrouted_select_aid_without_matching_entry() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_unrouted_select_aid_without_matching_entry() {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = ISO_DEP_LISTEN;
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, &[aid_entry(DH_ROUTE, &GESTURE_EXCHANGE_AID)]).await;
-        peers.expect_answered(&select(&NDEF_AID), &NOT_FOUND).await;
-    })
-    .await;
+    peers.set_routing(&mut nfcc, 0, &[aid_entry(DH_ROUTE, &GESTURE_EXCHANGE_AID)]);
+    peers.expect_answered(&mut nfcc, &select(&NDEF_AID), &NOT_FOUND);
 
     assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
 }
 
-#[tokio::test]
-async fn test_select_aid_routed_to_nfcee_not_found() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_select_aid_routed_to_nfcee_not_found() {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = ISO_DEP_LISTEN;
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, &[aid_entry(0x01, &NDEF_AID)]).await;
-        peers.expect_answered(&select(&NDEF_AID), &NOT_FOUND).await;
-    })
-    .await;
+    peers.set_routing(&mut nfcc, 0, &[aid_entry(0x01, &NDEF_AID)]);
+    peers.expect_answered(&mut nfcc, &select(&NDEF_AID), &NOT_FOUND);
 
     assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
 }
 
-#[tokio::test]
-async fn test_select_aid_respects_power_sub_state() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_select_aid_respects_power_sub_state() {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = ISO_DEP_LISTEN;
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, &[aid_entry(DH_ROUTE, &NDEF_AID)]).await;
-        peers.expect_forwarded(&select(&NDEF_AID)).await;
+    peers.set_routing(&mut nfcc, 0, &[aid_entry(DH_ROUTE, &NDEF_AID)]);
+    peers.expect_forwarded(&mut nfcc, &select(&NDEF_AID));
 
-        peers.set_power_sub_state(nci::PowerState::SwitchedOnSubstate3).await;
-        peers.expect_answered(&select(&NDEF_AID), &NOT_FOUND).await;
-    })
-    .await;
+    peers.set_power_sub_state(&mut nfcc, nci::PowerState::SwitchedOnSubstate3);
+    peers.expect_answered(&mut nfcc, &select(&NDEF_AID), &NOT_FOUND);
 }
 
-#[tokio::test]
-async fn test_core_reset_keep_config_preserves_listen_routing() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_core_reset_keep_config_preserves_listen_routing() {
+    let (peers, mut nfcc) = setup();
     let table = [aid_entry(DH_ROUTE, &NDEF_AID)];
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, &table).await;
-        peers.core_reset(nci::ResetType::KeepConfig).await;
-        assert_eq!(peers.get_routing().await, routing_response(&table));
-    })
-    .await;
+    peers.set_routing(&mut nfcc, 0, &table);
+    peers.core_reset(&mut nfcc, nci::ResetType::KeepConfig);
+    assert_eq!(peers.get_routing(&mut nfcc), routing_response(&table));
 }
 
-#[tokio::test]
-async fn test_core_reset_config_clears_listen_routing_and_power_sub_state() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_core_reset_config_clears_listen_routing_and_power_sub_state() {
+    let (peers, mut nfcc) = setup();
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, &[aid_entry(DH_ROUTE, &NDEF_AID)]).await;
-        peers.set_power_sub_state(nci::PowerState::SwitchedOnSubstate3).await;
-        peers.core_reset(nci::ResetType::ResetConfig).await;
-        assert_eq!(peers.get_routing().await, routing_response(&[]));
-    })
-    .await;
+    peers.set_routing(&mut nfcc, 0, &[aid_entry(DH_ROUTE, &NDEF_AID)]);
+    peers.set_power_sub_state(&mut nfcc, nci::PowerState::SwitchedOnSubstate3);
+    peers.core_reset(&mut nfcc, nci::ResetType::ResetConfig);
+    assert_eq!(peers.get_routing(&mut nfcc), routing_response(&[]));
 
     assert_eq!(nfcc.state.power_sub_state, nci::PowerState::SwitchedOnState);
 }
 
-#[tokio::test]
-async fn test_empty_frame_answered_by_controller() {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_empty_frame_answered_by_controller() {
+    let (peers, mut nfcc) = setup();
     nfcc.state.rf_state = ISO_DEP_LISTEN;
 
-    run(&mut nfcc, async {
-        peers.set_routing(0, &[iso_dep_entry(DH_ROUTE, SWITCHED_ON)]).await;
-        peers.expect_answered(&[], &[]).await;
-    })
-    .await;
+    peers.set_routing(&mut nfcc, 0, &[iso_dep_entry(DH_ROUTE, SWITCHED_ON)]);
+    peers.expect_answered(&mut nfcc, &[], &[]);
 }
 
 #[test]
@@ -1544,16 +1888,6 @@ const DEFAULT_BIT_FRAME_SDD: u8 = 0x08;
 const RATS_RESPONSE_BYTES: [u8; 5] = [0x05, 0x78, 0x80, 0x71, 0x02];
 const SAMPLE_APDU: [u8; 2] = [0x90, 0x00];
 
-fn shift_inactivity_timer(controller: &mut Controller<'_>, elapsed: Duration) {
-    let last_rx = controller.state.last_rf_received_time.expect("inactivity timer is not armed");
-    controller.state.last_rf_received_time =
-        Some(last_rx.checked_sub(elapsed).expect("elapsed exceeds current time"));
-}
-
-async fn read_nci_packet(peers: &mut Peers) -> Vec<u8> {
-    time::timeout(TIMEOUT, peers.read_nci()).await.expect("timed out waiting for NCI packet")
-}
-
 fn rf_link_loss_ntf() -> Vec<u8> {
     encode(nci::RfDeactivateNotification {
         deactivation_type: nci::DeactivationType::Discovery,
@@ -1615,20 +1949,25 @@ fn nfca_poll_response_packet(sender: u16) -> Result<rf::RfPacket> {
     .try_into()?)
 }
 
-async fn enter_wait_for_select_response(nfcc: &mut Controller<'_>) -> Result<()> {
+fn enter_wait_for_select_response(nfcc: &mut Controller, now: Instant) -> Result<()> {
     nfcc.state.rf_state = RfState::Discovery;
     nfcc.state.discover_configuration = vec![nci::DiscoverConfiguration {
         technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
         discovery_frequency: 1,
     }];
-    nfcc.receive_rf(nfca_poll_response_packet(PEER_ID)?).await?;
-    nfcc.activate_poll_interface(0, nci::RfProtocolType::IsoDep, nci::RfInterfaceType::IsoDep)?;
+    nfcc.handle_rf(&nfca_poll_response_packet(PEER_ID)?, now)?;
+    nfcc.activate_poll_interface(
+        0,
+        nci::RfProtocolType::IsoDep,
+        nci::RfInterfaceType::IsoDep,
+        now,
+    )?;
     assert!(matches!(nfcc.state.rf_state, RfState::WaitForSelectResponse { id: PEER_ID, .. }));
     Ok(())
 }
 
-async fn enter_poll_active(peers: &mut Peers, nfcc: &mut Controller<'_>) -> Result<()> {
-    enter_wait_for_select_response(nfcc).await?;
+fn enter_poll_active(nfcc: &mut Controller, now: Instant) -> Result<()> {
+    enter_wait_for_select_response(nfcc, now)?;
     let select_resp: rf::RfPacket = rf::IsoDepT4ATSelectResponse {
         sender: PEER_ID,
         receiver: NFCC_ID,
@@ -1637,166 +1976,161 @@ async fn enter_poll_active(peers: &mut Peers, nfcc: &mut Controller<'_>) -> Resu
         rats_response: RATS_RESPONSE_BYTES.to_vec(),
     }
     .try_into()?;
-    nfcc.receive_rf(select_resp).await?;
-    let activated = read_nci_packet(peers).await;
+    nfcc.handle_rf(&select_resp, now)?;
+    let activated = read_nci(nfcc);
     assert_eq!(activated[..2], [0x61, 0x05], "expected RF_INTF_ACTIVATED_NTF");
     assert_eq!(nfcc.state.rf_state, ISO_DEP_POLL);
     Ok(())
 }
 
-async fn enter_listen_active(peers: &mut Peers, nfcc: &mut Controller<'_>) {
+fn enter_listen_active(peers: &Peers, nfcc: &mut Controller) {
     nfcc.state.rf_state = RfState::Discovery;
     nfcc.state.discover_configuration = vec![nci::DiscoverConfiguration {
         technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
         discovery_frequency: 1,
     }];
-    run(nfcc, peers.activate_listen()).await;
+    peers.activate_listen(nfcc);
     assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
 }
 
-async fn assert_poll_active_watchdog_ignores_packet(packet: rf::RfPacket) -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
-    enter_poll_active(&mut peers, &mut nfcc).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.receive_rf(packet).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.tick().await?;
+fn assert_poll_active_watchdog_ignores_packet(packet: &rf::RfPacket) -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
+    enter_poll_active(&mut nfcc, t0)?;
+    let t1 = t0 + PARTIAL_INACTIVITY_WINDOW;
+    nfcc.handle_rf(packet, t1)?;
+    nfcc.tick(t1 + PARTIAL_INACTIVITY_WINDOW)?;
     assert_eq!(nfcc.state.rf_state, RfState::Discovery);
-    assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
+    assert_eq!(read_nci(&mut nfcc), rf_link_loss_ntf());
     Ok(())
 }
 
-async fn assert_listen_active_watchdog_ignores_packet(packet: rf::RfPacket) -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
-    enter_listen_active(&mut peers, &mut nfcc).await;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.receive_rf(packet).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.tick().await?;
+fn assert_listen_active_watchdog_ignores_packet(packet: &rf::RfPacket) -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
+    enter_listen_active(&peers, &mut nfcc);
+    let t1 = t0 + PARTIAL_INACTIVITY_WINDOW;
+    nfcc.handle_rf(packet, t1)?;
+    nfcc.tick(t1 + PARTIAL_INACTIVITY_WINDOW)?;
     assert_eq!(nfcc.state.rf_state, RfState::Discovery);
-    assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
+    assert_eq!(read_nci(&mut nfcc), rf_link_loss_ntf());
     Ok(())
 }
 
-#[tokio::test]
-async fn test_poll_active_watchdog_ignores_background_poll_commands() -> Result<()> {
-    assert_poll_active_watchdog_ignores_packet(poll_command_packet(PEER_ID)?).await
+#[test]
+fn test_poll_active_watchdog_ignores_background_poll_commands() -> Result<()> {
+    assert_poll_active_watchdog_ignores_packet(&poll_command_packet(PEER_ID)?)
 }
 
-#[tokio::test]
-async fn test_poll_active_watchdog_ignores_passive_field_info() -> Result<()> {
+#[test]
+fn test_poll_active_watchdog_ignores_passive_field_info() -> Result<()> {
     let packet = field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?;
-    assert_poll_active_watchdog_ignores_packet(packet).await
+    assert_poll_active_watchdog_ignores_packet(&packet)
 }
 
-#[tokio::test]
-async fn test_poll_active_watchdog_ignores_passive_field_off() -> Result<()> {
+#[test]
+fn test_poll_active_watchdog_ignores_passive_field_off() -> Result<()> {
     let packet = field_info_packet(PEER_ID, rf::FieldStatus::FieldOff)?;
-    assert_poll_active_watchdog_ignores_packet(packet).await
+    assert_poll_active_watchdog_ignores_packet(&packet)
 }
 
-#[tokio::test]
-async fn test_poll_active_watchdog_ignores_unselected_peer_data() -> Result<()> {
+#[test]
+fn test_poll_active_watchdog_ignores_unselected_peer_data() -> Result<()> {
     let packet = isodep_data_packet(OTHER_PEER_ID, NFCC_ID)?;
-    assert_poll_active_watchdog_ignores_packet(packet).await
+    assert_poll_active_watchdog_ignores_packet(&packet)
 }
 
-#[tokio::test]
-async fn test_poll_active_watchdog_refreshes_on_selected_peer_data() -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
-    enter_poll_active(&mut peers, &mut nfcc).await?;
-    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY);
-
-    nfcc.receive_rf(isodep_data_packet(PEER_ID, NFCC_ID)?).await?;
-
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.tick().await?;
+#[test]
+fn test_poll_active_watchdog_refreshes_on_selected_peer_data() -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
+    enter_poll_active(&mut nfcc, t0)?;
+    let t1 = t0 + EXPIRED_INACTIVITY;
+    nfcc.handle_rf(&isodep_data_packet(PEER_ID, NFCC_ID)?, t1)?;
+    nfcc.tick(t1 + PARTIAL_INACTIVITY_WINDOW)?;
     assert_eq!(nfcc.state.rf_state, ISO_DEP_POLL);
     Ok(())
 }
 
-#[tokio::test]
-async fn test_listen_active_watchdog_ignores_background_poll_commands() -> Result<()> {
-    assert_listen_active_watchdog_ignores_packet(poll_command_packet(PEER_ID)?).await
+#[test]
+fn test_listen_active_watchdog_ignores_background_poll_commands() -> Result<()> {
+    assert_listen_active_watchdog_ignores_packet(&poll_command_packet(PEER_ID)?)
 }
 
-#[tokio::test]
-async fn test_listen_active_watchdog_ignores_passive_field_info() -> Result<()> {
+#[test]
+fn test_listen_active_watchdog_ignores_passive_field_info() -> Result<()> {
     let packet = field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?;
-    assert_listen_active_watchdog_ignores_packet(packet).await
+    assert_listen_active_watchdog_ignores_packet(&packet)
 }
 
-#[tokio::test]
-async fn test_listen_active_watchdog_refreshes_on_selected_peer_data() -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
-    enter_listen_active(&mut peers, &mut nfcc).await;
-    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY);
-
-    nfcc.receive_rf(isodep_data_packet(PEER_ID, NFCC_ID)?).await?;
-
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.tick().await?;
+#[test]
+fn test_listen_active_watchdog_refreshes_on_selected_peer_data() -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
+    enter_listen_active(&peers, &mut nfcc);
+    let t1 = t0 + EXPIRED_INACTIVITY;
+    nfcc.handle_rf(&isodep_data_packet(PEER_ID, NFCC_ID)?, t1)?;
+    nfcc.tick(t1 + PARTIAL_INACTIVITY_WINDOW)?;
     assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
     Ok(())
 }
 
-#[tokio::test]
-async fn test_wait_for_select_response_arms_and_expires_watchdog() -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_wait_for_select_response_arms_and_expires_watchdog() -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
     nfcc.state.rf_state = RfState::Discovery;
     nfcc.state.discover_configuration = vec![nci::DiscoverConfiguration {
         technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
         discovery_frequency: 1,
     }];
-    nfcc.receive_rf(nfca_poll_response_packet(PEER_ID)?).await?;
+    nfcc.handle_rf(&nfca_poll_response_packet(PEER_ID)?, t0)?;
     assert!(nfcc.state.last_rf_received_time.is_none());
-    nfcc.activate_poll_interface(0, nci::RfProtocolType::IsoDep, nci::RfInterfaceType::IsoDep)?;
+    nfcc.activate_poll_interface(0, nci::RfProtocolType::IsoDep, nci::RfInterfaceType::IsoDep, t0)?;
     assert!(matches!(nfcc.state.rf_state, RfState::WaitForSelectResponse { id: PEER_ID, .. }));
 
-    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY);
-    nfcc.tick().await?;
+    nfcc.tick(t0 + EXPIRED_INACTIVITY)?;
 
     assert_eq!(nfcc.state.rf_state, RfState::Discovery);
-    assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
+    assert_eq!(read_nci(&mut nfcc), rf_link_loss_ntf());
     Ok(())
 }
 
-#[tokio::test]
-async fn test_wait_for_select_response_watchdog_ignores_passive_field_info() -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
-    enter_wait_for_select_response(&mut nfcc).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-
-    nfcc.receive_rf(field_info_packet(OTHER_PEER_ID, rf::FieldStatus::FieldOn)?).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.tick().await?;
+#[test]
+fn test_wait_for_select_response_watchdog_ignores_passive_field_info() -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
+    enter_wait_for_select_response(&mut nfcc, t0)?;
+    let t1 = t0 + PARTIAL_INACTIVITY_WINDOW;
+    nfcc.handle_rf(&field_info_packet(OTHER_PEER_ID, rf::FieldStatus::FieldOn)?, t1)?;
+    nfcc.tick(t1 + PARTIAL_INACTIVITY_WINDOW)?;
 
     assert_eq!(nfcc.state.rf_state, RfState::Discovery);
-    assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
+    assert_eq!(read_nci(&mut nfcc), rf_link_loss_ntf());
     Ok(())
 }
 
-#[tokio::test]
-async fn test_passive_field_info_field_on_expires_to_field_off() -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_passive_field_info_field_on_expires_to_field_off() -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
     nfcc.state
         .config_parameters
         .set(nci::ConfigParameterId::RfFieldInfo, &[RF_FIELD_INFO_ENABLED])
         .unwrap();
 
-    nfcc.receive_rf(field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?).await?;
+    nfcc.handle_rf(&field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?, t0)?;
     assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
     assert_eq!(
-        read_nci_packet(&mut peers).await,
+        read_nci(&mut nfcc),
         encode(nci::RfFieldInfoNotification { rf_field_status: nci::RfFieldStatus::FieldDetected })
     );
 
-    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY);
-    nfcc.tick().await?;
+    nfcc.tick(t0 + EXPIRED_INACTIVITY)?;
 
     assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
     assert_eq!(
-        read_nci_packet(&mut peers).await,
+        read_nci(&mut nfcc),
         encode(nci::RfFieldInfoNotification {
             rf_field_status: nci::RfFieldStatus::NoFieldDetected,
         })
@@ -1804,24 +2138,25 @@ async fn test_passive_field_info_field_on_expires_to_field_off() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_passive_field_info_field_off_disarms_timeout() -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_passive_field_info_field_off_disarms_timeout() -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
     nfcc.state
         .config_parameters
         .set(nci::ConfigParameterId::RfFieldInfo, &[RF_FIELD_INFO_ENABLED])
         .unwrap();
 
-    nfcc.receive_rf(field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?).await?;
+    nfcc.handle_rf(&field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?, t0)?;
     assert_eq!(
-        read_nci_packet(&mut peers).await,
+        read_nci(&mut nfcc),
         encode(nci::RfFieldInfoNotification { rf_field_status: nci::RfFieldStatus::FieldDetected })
     );
 
-    nfcc.receive_rf(field_info_packet(PEER_ID, rf::FieldStatus::FieldOff)?).await?;
+    nfcc.handle_rf(&field_info_packet(PEER_ID, rf::FieldStatus::FieldOff)?, t0)?;
 
     assert_eq!(
-        read_nci_packet(&mut peers).await,
+        read_nci(&mut nfcc),
         encode(nci::RfFieldInfoNotification {
             rf_field_status: nci::RfFieldStatus::NoFieldDetected,
         })
@@ -1830,26 +2165,26 @@ async fn test_passive_field_info_field_off_disarms_timeout() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_discovery_repeated_poll_command_refreshes_field_timer() -> Result<()> {
-    let (mut peers, mut nfcc) = setup();
+#[test]
+fn test_discovery_repeated_poll_command_refreshes_field_timer() -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
     nfcc.state
         .config_parameters
         .set(nci::ConfigParameterId::RfFieldInfo, &[RF_FIELD_INFO_ENABLED])
         .unwrap();
     nfcc.state.rf_state = RfState::Discovery;
 
-    nfcc.receive_rf(poll_command_packet(PEER_ID)?).await?;
+    nfcc.handle_rf(&poll_command_packet(PEER_ID)?, t0)?;
     assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
     assert_eq!(
-        read_nci_packet(&mut peers).await,
+        read_nci(&mut nfcc),
         encode(nci::RfFieldInfoNotification { rf_field_status: nci::RfFieldStatus::FieldDetected })
     );
 
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.receive_rf(poll_command_packet(PEER_ID)?).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
-    nfcc.tick().await?;
+    let t1 = t0 + PARTIAL_INACTIVITY_WINDOW;
+    nfcc.handle_rf(&poll_command_packet(PEER_ID)?, t1)?;
+    nfcc.tick(t1 + PARTIAL_INACTIVITY_WINDOW)?;
 
     assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
     Ok(())

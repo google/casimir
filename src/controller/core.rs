@@ -30,8 +30,8 @@ pub(super) const MAX_DATA_PACKET_PAYLOAD_SIZE: u8 = 255;
 const NUMBER_OF_CREDITS: u8 = 1;
 const MAX_NFCV_RF_FRAME_SIZE: u16 = 512;
 
-impl Controller<'_> {
-    pub(super) async fn core_reset(&mut self, cmd: nci::CoreResetCommand) -> Result<()> {
+impl Controller {
+    pub(super) fn core_reset(&mut self, cmd: &nci::CoreResetCommand) -> Result<()> {
         info!("[{}] CORE_RESET_CMD", self.id);
         info!("         ResetType: {:?}", cmd.reset_type());
 
@@ -54,8 +54,9 @@ impl Controller<'_> {
         }
         self.state.pending_listen_routing_table.clear();
         self.state.power_sub_state = nci::PowerState::SwitchedOnState;
+        self.clear_discovery_timers();
 
-        self.send_control(nci::CoreResetResponse { status: nci::Status::Ok }).await?;
+        self.send_control(nci::CoreResetResponse { status: nci::Status::Ok })?;
 
         self.send_control(nci::CoreResetNotification {
             trigger: nci::ResetTrigger::ResetCommand,
@@ -66,13 +67,12 @@ impl Controller<'_> {
             nci_version: NCI_VERSION,
             manufacturer_id: MANUFACTURER_ID,
             manufacturer_specific_information: MANUFACTURER_SPECIFIC_INFORMATION.to_vec(),
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    pub(super) async fn core_init(&mut self, _cmd: nci::CoreInitCommand) -> Result<()> {
+    pub(super) fn core_init(&mut self, _cmd: nci::CoreInitCommand) -> Result<()> {
         info!("[{}] CORE_INIT_CMD", self.id);
 
         self.send_control(nci::CoreInitResponse {
@@ -109,13 +109,12 @@ impl Controller<'_> {
                     extensions: vec![],
                 },
             ],
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    pub(super) async fn core_set_config(&mut self, cmd: nci::CoreSetConfigCommand) -> Result<()> {
+    pub(super) fn core_set_config(&mut self, cmd: &nci::CoreSetConfigCommand) -> Result<()> {
         info!("[{}] CORE_SET_CONFIG_CMD", self.id);
 
         let invalid_parameters: Vec<_> = cmd
@@ -166,13 +165,12 @@ impl Controller<'_> {
                 nci::Status::InvalidParam
             },
             parameters: invalid_parameters,
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    pub(super) async fn core_config(&mut self, cmd: nci::CoreGetConfigCommand) -> Result<()> {
+    pub(super) fn core_config(&mut self, cmd: &nci::CoreGetConfigCommand) -> Result<()> {
         info!("[{}] CORE_GET_CONFIG_CMD", self.id);
 
         let results: Vec<_> = cmd
@@ -209,13 +207,12 @@ impl Controller<'_> {
                 status: nci::Status::InvalidParam,
                 parameters: invalid_parameters,
             }
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    pub(super) async fn core_conn_create(&mut self, cmd: nci::CoreConnCreateCommand) -> Result<()> {
+    pub(super) fn core_conn_create(&mut self, cmd: &nci::CoreConnCreateCommand) -> Result<()> {
         info!("[{}] CORE_CONN_CREATE_CMD", self.id);
 
         let result: std::result::Result<u8, nci::Status> = (|| {
@@ -302,20 +299,18 @@ impl Controller<'_> {
                 initial_number_of_credits: 0xff,
                 conn_id: nci::ConnId::StaticRf,
             },
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    pub(super) async fn core_conn_close(&mut self, cmd: nci::CoreConnCloseCommand) -> Result<()> {
+    pub(super) fn core_conn_close(&mut self, cmd: &nci::CoreConnCloseCommand) -> Result<()> {
         info!("[{}] CORE_CONN_CLOSE_CMD", self.id);
 
         let conn_id = match cmd.conn_id() {
             nci::ConnId::StaticRf | nci::ConnId::StaticHci => {
                 warn!("[{}] core_conn_close called with static conn_id", self.id);
-                self.send_control(nci::CoreConnCloseResponse { status: nci::Status::Rejected })
-                    .await?;
+                self.send_control(nci::CoreConnCloseResponse { status: nci::Status::Rejected })?;
                 return Ok(());
             }
             nci::ConnId::Dynamic(id) => nci::ConnId::to_dynamic(id),
@@ -341,20 +336,20 @@ impl Controller<'_> {
             self.state.clear_data_segments(cmd.conn_id());
         }
 
-        self.send_control(nci::CoreConnCloseResponse { status }).await?;
+        self.send_control(nci::CoreConnCloseResponse { status })?;
 
         Ok(())
     }
 
-    pub(super) async fn core_set_power_sub_state(
+    pub(super) fn core_set_power_sub_state(
         &mut self,
-        cmd: nci::CoreSetPowerSubStateCommand,
+        cmd: &nci::CoreSetPowerSubStateCommand,
     ) -> Result<()> {
         info!("[{}] CORE_SET_POWER_SUB_STATE_CMD", self.id);
         info!("         State: {:?}", cmd.power_state());
 
         self.state.power_sub_state = cmd.power_state();
-        self.send_control(nci::CoreSetPowerSubStateResponse { status: nci::Status::Ok }).await?;
+        self.send_control(nci::CoreSetPowerSubStateResponse { status: nci::Status::Ok })?;
 
         Ok(())
     }
