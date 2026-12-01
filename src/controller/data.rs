@@ -28,8 +28,8 @@ fn select_aid(apdu: &[u8]) -> Option<&[u8]> {
     }
 }
 
-impl Controller<'_> {
-    async fn rf_conn_data(&mut self, packet: nci::DataPacket) -> Result<()> {
+impl Controller {
+    fn rf_conn_data(&mut self, packet: &nci::DataPacket, now: Instant) -> Result<()> {
         info!("[{}] received data on RF logical connection", self.id);
 
         // TODO(henrichataing) implement credit based control flow.
@@ -48,7 +48,7 @@ impl Controller<'_> {
                 rf_interface: nci::RfInterfaceType::IsoDep,
                 ..
             } => {
-                self.state.last_rf_received_time = Some(Instant::now());
+                self.state.last_rf_received_time = Some(now);
                 self.send_rf(rf::Data {
                     receiver: id,
                     sender: self.id,
@@ -65,7 +65,6 @@ impl Controller<'_> {
                         credits: 1,
                     }],
                 })
-                .await
             }
             RfState::PollActive {
                 rf_protocol: rf::Protocol::IsoDep,
@@ -84,8 +83,7 @@ impl Controller<'_> {
                             conn_id: nci::ConnId::StaticRf,
                             cr: 0,
                             payload: self.state.rf_activation_parameters.clone(),
-                        })
-                        .await?;
+                        })?;
                     }
                     // DESELECT command
                     // TODO(henrichataing) check if the command should be
@@ -108,7 +106,6 @@ impl Controller<'_> {
                         credits: 1,
                     }],
                 })
-                .await
             }
             RfState::PollActive { rf_protocol, rf_interface, .. }
             | RfState::ListenActive { rf_protocol, rf_interface, .. } => {
@@ -130,7 +127,7 @@ impl Controller<'_> {
         info!("[{}] received data on HCI logical connection", self.id);
     }
 
-    async fn dynamic_conn_data(&mut self, conn_id: u8, packet: nci::DataPacket) -> Result<()> {
+    fn dynamic_conn_data(&mut self, conn_id: u8, packet: &nci::DataPacket) -> Result<()> {
         info!("[{}] received data on dynamic logical connection", self.id);
         let response = packet.payload();
 
@@ -139,8 +136,7 @@ impl Controller<'_> {
             conn_id: nci::ConnId::from_dynamic(conn_id),
             cr: 0,
             payload: response.to_vec(),
-        })
-        .await?;
+        })?;
 
         // Resplenish the credit count for the HCI Connection.
         self.send_control(nci::CoreConnCreditsNotification {
@@ -149,23 +145,22 @@ impl Controller<'_> {
                 credits: 1,
             }],
         })
-        .await
     }
 
-    pub(super) async fn receive_data(&mut self, packet: nci::DataPacket) -> Result<()> {
+    pub(super) fn receive_data(&mut self, packet: &nci::DataPacket, now: Instant) -> Result<()> {
         info!("[{}] receive_data({})", self.id, u8::from(packet.conn_id()));
 
         match packet.conn_id() {
-            nci::ConnId::StaticRf => self.rf_conn_data(packet).await,
+            nci::ConnId::StaticRf => self.rf_conn_data(packet, now),
             nci::ConnId::StaticHci => {
                 self.hci_conn_data();
                 Ok(())
             }
-            nci::ConnId::Dynamic(id) => self.dynamic_conn_data(*id, packet).await,
+            nci::ConnId::Dynamic(id) => self.dynamic_conn_data(*id, packet),
         }
     }
 
-    pub(super) async fn data_packet(&mut self, data: rf::Data) -> Result<()> {
+    pub(super) fn data_packet(&mut self, data: &rf::Data, now: Instant) -> Result<()> {
         info!("[{}] data_packet()", self.id);
 
         match (self.state.rf_state, data.protocol()) {
@@ -193,7 +188,7 @@ impl Controller<'_> {
                     // An empty frame is a presence check of the ISO-DEP link.
                     // It is answered by the NFCC and never sent to the DH.
                     if payload.is_empty() {
-                        self.state.last_rf_received_time = Some(Instant::now());
+                        self.state.last_rf_received_time = Some(now);
                         self.send_rf(respond(vec![]))?;
                         return Ok(());
                     }
@@ -205,20 +200,19 @@ impl Controller<'_> {
                         .filter(|aid| self.state.resolve_aid_route(aid) != Some(DH_ROUTE))
                     {
                         info!("[{}] no route to the DH for AID {:02x?}", self.id, aid);
-                        self.state.last_rf_received_time = Some(Instant::now());
+                        self.state.last_rf_received_time = Some(now);
                         // File or application not found.
                         self.send_rf(respond(vec![0x6A, 0x82]))?;
                         return Ok(());
                     }
                 }
-                self.state.last_rf_received_time = Some(Instant::now());
+                self.state.last_rf_received_time = Some(now);
                 self.send_data(nci::DataPacket {
                     mt: nci::MessageType::Data,
                     conn_id: nci::ConnId::StaticRf,
                     cr: 0,
                     payload: data.data().clone(),
                 })
-                .await
             }
             (RfState::PollActive { id, .. } | RfState::ListenActive { id, .. }, _)
                 if id != data.sender() =>

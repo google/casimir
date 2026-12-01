@@ -17,17 +17,16 @@ use crate::packets::{nci, rf};
 use anyhow::Result;
 use log::{info, warn};
 use pdl_runtime::Packet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::core::{MAX_DATA_PACKET_PAYLOAD_SIZE, MAX_ROUTING_TABLE_SIZE};
-use super::{Controller, RfMode, RfPollResponse, RfState, State};
+use super::{Controller, POLL_INTERVAL, RfMode, RfPollResponse, RfState, State};
 
 /// NFCEE ID of the DH in a Listen Mode Routing Table entry.
 pub(super) const DH_ROUTE: u8 = 0x00;
 
-/// Time in milliseconds that Casimir waits for poll responses after
-/// sending a poll command.
-pub(super) const POLL_RESPONSE_TIMEOUT: u64 = 200;
+/// Time that Casimir waits for poll responses after sending a poll command.
+pub(super) const POLL_RESPONSE_TIMEOUT: Duration = Duration::from_millis(200);
 
 impl State {
     /// Returns the NFCEE ID that a SELECT command for `aid` received over
@@ -168,19 +167,19 @@ impl State {
     }
 }
 
-impl Controller<'_> {
-    pub(super) async fn rf_discover_map(&mut self, cmd: nci::RfDiscoverMapCommand) -> Result<()> {
+impl Controller {
+    pub(super) fn rf_discover_map(&mut self, cmd: &nci::RfDiscoverMapCommand) -> Result<()> {
         info!("[{}] RF_DISCOVER_MAP_CMD", self.id);
 
         self.state.discover_map.clone_from(cmd.mapping_configurations());
-        self.send_control(nci::RfDiscoverMapResponse { status: nci::Status::Ok }).await?;
+        self.send_control(nci::RfDiscoverMapResponse { status: nci::Status::Ok })?;
 
         Ok(())
     }
 
-    pub(super) async fn rf_set_listen_mode_routing(
+    pub(super) fn rf_set_listen_mode_routing(
         &mut self,
-        cmd: nci::RfSetListenModeRoutingCommand,
+        cmd: &nci::RfSetListenModeRoutingCommand,
     ) -> Result<()> {
         info!("[{}] RF_SET_LISTEN_MODE_ROUTING_CMD", self.id);
 
@@ -205,8 +204,7 @@ impl Controller<'_> {
             );
             self.state.pending_listen_routing_table.clear();
             self.state.listen_routing_table.clear();
-            self.send_control(nci::RfSetListenModeRoutingResponse { status: nci::Status::Failed })
-                .await?;
+            self.send_control(nci::RfSetListenModeRoutingResponse { status: nci::Status::Failed })?;
             return Ok(());
         }
 
@@ -216,12 +214,12 @@ impl Controller<'_> {
                 std::mem::take(&mut self.state.pending_listen_routing_table);
         }
 
-        self.send_control(nci::RfSetListenModeRoutingResponse { status: nci::Status::Ok }).await?;
+        self.send_control(nci::RfSetListenModeRoutingResponse { status: nci::Status::Ok })?;
 
         Ok(())
     }
 
-    pub(super) async fn rf_listen_mode_routing(
+    pub(super) fn rf_listen_mode_routing(
         &mut self,
         _cmd: nci::RfGetListenModeRoutingCommand,
     ) -> Result<()> {
@@ -231,13 +229,12 @@ impl Controller<'_> {
             status: nci::Status::Ok,
             more_to_follow: 0,
             routing_entries: self.state.listen_routing_table.clone(),
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    pub(super) async fn rf_discover(&mut self, cmd: nci::RfDiscoverCommand) -> Result<()> {
+    pub(super) fn rf_discover(&mut self, cmd: &nci::RfDiscoverCommand, now: Instant) -> Result<()> {
         info!("[{}] RF_DISCOVER_CMD", self.id);
         for config in cmd.configurations() {
             info!("         TechMode: {:?}", config.technology_and_mode);
@@ -245,22 +242,12 @@ impl Controller<'_> {
 
         if self.state.rf_state != RfState::Idle && self.state.rf_state != RfState::Discovery {
             warn!("[{}] rf_discover received in {:?} state", self.id, self.state.rf_state);
-            self.send_control(nci::RfDiscoverResponse { status: nci::Status::SemanticError })
-                .await?;
+            self.send_control(nci::RfDiscoverResponse { status: nci::Status::SemanticError })?;
             return Ok(());
         }
 
         self.state.discover_configuration.clone_from(cmd.configurations());
-        self.state.rf_state = RfState::Discovery;
-        let has_poll = self.state.discover_configuration.iter().any(|c| {
-            matches!(
-                c.technology_and_mode,
-                nci::RfTechnologyAndMode::NfcAPassivePollMode
-                    | nci::RfTechnologyAndMode::NfcBPassivePollMode
-                    | nci::RfTechnologyAndMode::NfcFPassivePollMode
-                    | nci::RfTechnologyAndMode::NfcVPassivePollMode
-            )
-        });
+        let has_poll = self.has_poll_configuration();
         let has_listen = self.state.discover_configuration.iter().any(|c| {
             matches!(
                 c.technology_and_mode,
@@ -272,15 +259,17 @@ impl Controller<'_> {
         if has_poll && !has_listen {
             self.state.passive_observe_mode = 0;
         }
+        self.enter_discovery(now);
 
-        self.send_control(nci::RfDiscoverResponse { status: nci::Status::Ok }).await?;
+        self.send_control(nci::RfDiscoverResponse { status: nci::Status::Ok })?;
 
         Ok(())
     }
 
-    pub(super) async fn rf_discover_select(
+    pub(super) fn rf_discover_select(
         &mut self,
-        cmd: nci::RfDiscoverSelectCommand,
+        cmd: &nci::RfDiscoverSelectCommand,
+        now: Instant,
     ) -> Result<()> {
         info!("[{}] RF_DISCOVER_SELECT_CMD", self.id);
         info!("         DiscoveryID: {:?}", cmd.rf_discovery_id());
@@ -291,16 +280,16 @@ impl Controller<'_> {
             && self.state.rf_state != RfState::Discovery
         {
             warn!("[{}] rf_discover_select received in {:?} state", self.id, self.state.rf_state);
-            self.send_control(nci::RfDiscoverSelectResponse { status: nci::Status::SemanticError })
-                .await?;
+            self.send_control(nci::RfDiscoverSelectResponse {
+                status: nci::Status::SemanticError,
+            })?;
             return Ok(());
         }
 
         let rf_discovery_id = match cmd.rf_discovery_id() {
             nci::RfDiscoveryId::Rfu(_) => {
                 warn!("[{}] rf_discover_select with RFU id", self.id);
-                self.send_control(nci::RfDiscoverSelectResponse { status: nci::Status::Rejected })
-                    .await?;
+                self.send_control(nci::RfDiscoverSelectResponse { status: nci::Status::Rejected })?;
                 return Ok(());
             }
             nci::RfDiscoveryId::Id(id) => {
@@ -311,23 +300,26 @@ impl Controller<'_> {
                     warn!("[{}] rf_discover_select with invalid id", self.id);
                     self.send_control(nci::RfDiscoverSelectResponse {
                         status: nci::Status::Rejected,
-                    })
-                    .await?;
+                    })?;
                     return Ok(());
                 }
             }
         };
 
-        self.send_control(nci::RfDiscoverSelectResponse { status: nci::Status::Ok }).await?;
+        self.send_control(nci::RfDiscoverSelectResponse { status: nci::Status::Ok })?;
 
         // Send RF select command to the peer to activate the device.
         // The command has varying parameters based on the activated protocol.
-        self.activate_poll_interface(rf_discovery_id, cmd.rf_protocol(), cmd.rf_interface())?;
+        self.activate_poll_interface(rf_discovery_id, cmd.rf_protocol(), cmd.rf_interface(), now)?;
 
         Ok(())
     }
 
-    pub(super) async fn rf_deactivate(&mut self, cmd: nci::RfDeactivateCommand) -> Result<()> {
+    pub(super) fn rf_deactivate(
+        &mut self,
+        cmd: &nci::RfDeactivateCommand,
+        now: Instant,
+    ) -> Result<()> {
         use nci::DeactivationType::{Discovery, IdleMode, SleepAfMode, SleepMode};
 
         info!("[{}] RF_DEACTIVATE_CMD", self.id);
@@ -366,8 +358,15 @@ impl Controller<'_> {
         // completing if a remote device is being selected.
         (next_state, self.state.rf_state) = (self.state.rf_state, next_state);
         self.state.clear_data_segments(nci::ConnId::StaticRf);
+        if status == nci::Status::Ok {
+            if self.state.rf_state == RfState::Discovery {
+                self.enter_discovery(now + POLL_INTERVAL);
+            } else {
+                self.clear_discovery_timers();
+            }
+        }
 
-        self.send_control(nci::RfDeactivateResponse { status }).await?;
+        self.send_control(nci::RfDeactivateResponse { status })?;
 
         // Deactivate the active RF interface if applicable
         // (next_state is the previous state in this context).
@@ -376,12 +375,12 @@ impl Controller<'_> {
                 info!("[{}] RF_DEACTIVATE_NTF", self.id);
                 info!("         Type: {:?}", cmd.deactivation_type());
                 info!("         Reason: DH_Request");
-                self.field_info(rf::FieldStatus::FieldOff, 255).await?;
+                self.state.last_rf_received_time = None;
+                self.field_info(rf::FieldStatus::FieldOff, 255, now)?;
                 self.send_control(nci::RfDeactivateNotification {
                     deactivation_type: cmd.deactivation_type(),
                     deactivation_reason: nci::DeactivationReason::DhRequest,
-                })
-                .await?;
+                })?;
             }
             _ => (),
         }
@@ -406,10 +405,11 @@ impl Controller<'_> {
         Ok(())
     }
 
-    pub(super) async fn field_info(
+    pub(super) fn field_info(
         &mut self,
         field_status: rf::FieldStatus,
         power_level: u8,
+        now: Instant,
     ) -> Result<()> {
         if self.state.remote_field_status != field_status {
             if self.state.config_parameters.rf_field_info != 0 {
@@ -418,27 +418,25 @@ impl Controller<'_> {
                         rf::FieldStatus::FieldOn => nci::RfFieldStatus::FieldDetected,
                         rf::FieldStatus::FieldOff => nci::RfFieldStatus::NoFieldDetected,
                     },
-                })
-                .await?;
+                })?;
             }
             if self.state.passive_observe_mode != nci::PassiveObserveMode::Disable.into() {
                 self.send_control(nci::AndroidPollingLoopNotification {
                     polling_frames: vec![nci::PollingFrame {
                         frame_type: nci::PollingFrameType::RemoteField,
                         flags: nci::PollingFrameFlags { format: nci::PollingFrameFormat::Short },
-                        timestamp: self.state.polling_frame_timestamp(),
+                        timestamp: self.state.polling_frame_timestamp(now),
                         gain: power_level,
                         payload: vec![field_status.into()],
                     }],
-                })
-                .await?;
+                })?;
             }
             self.state.remote_field_status = field_status;
         }
         Ok(())
     }
 
-    async fn poll_command(&mut self, cmd: rf::PollCommand) -> Result<()> {
+    fn poll_command(&mut self, cmd: &rf::PollCommand, now: Instant) -> Result<()> {
         if matches!(
             self.state.rf_state,
             RfState::PollActive { .. }
@@ -455,7 +453,7 @@ impl Controller<'_> {
         let technology = cmd.technology();
 
         // Synthesize RF Field Activation immediately when incoming carrier power is detected
-        self.field_info(rf::FieldStatus::FieldOn, cmd.power_level()).await?;
+        self.field_info(rf::FieldStatus::FieldOn, cmd.power_level(), now)?;
 
         // Android proprietary extension for polling frame notifications.
         // The NFCC should send the NCI_ANDROID_POLLING_FRAME_NTF to the Host
@@ -501,13 +499,13 @@ impl Controller<'_> {
                 };
                 self.state.last_observe_mode_state = Some(self.state.passive_observe_mode);
                 self.state.passive_observe_mode = nci::PassiveObserveMode::Disable.into();
-                self.state.exit_frame_start_time = Some(Instant::now());
+                self.state.exit_frame_start_time = Some(now);
+                self.sync_observe_mode_timers(now + POLL_INTERVAL);
 
                 self.send_control(nci::PassiveObserverSuspendedNotification {
                     exit_frame_type,
                     payload: data.clone(),
-                })
-                .await?;
+                })?;
             }
 
             self.send_control(nci::AndroidPollingLoopNotification {
@@ -558,12 +556,11 @@ impl Controller<'_> {
                             rf::PollingFrameFormat::Short => nci::PollingFrameFormat::Short,
                         },
                     },
-                    timestamp: self.state.polling_frame_timestamp(),
+                    timestamp: self.state.polling_frame_timestamp(now),
                     gain: cmd.power_level(),
                     payload: data,
                 }],
-            })
-            .await?;
+            })?;
         }
 
         // When the Passive Observe Mode is active, the NFCC shall not respond
@@ -653,7 +650,11 @@ impl Controller<'_> {
         Ok(())
     }
 
-    async fn t4at_select_command(&mut self, cmd: rf::IsoDepT4ATSelectCommand) -> Result<()> {
+    fn t4at_select_command(
+        &mut self,
+        cmd: &rf::IsoDepT4ATSelectCommand,
+        now: Instant,
+    ) -> Result<()> {
         info!("[{}] t4at_select_command()", self.id);
 
         let supports_listen = self.state.discover_configuration.iter().any(|config| {
@@ -678,7 +679,8 @@ impl Controller<'_> {
             rf_protocol: rf::Protocol::IsoDep,
             rf_interface: nci::RfInterfaceType::IsoDep,
         };
-        self.state.last_rf_received_time = Some(Instant::now());
+        self.clear_discovery_timers();
+        self.state.last_rf_received_time = Some(now);
         self.state.clear_data_segments(nci::ConnId::StaticRf);
 
         // [DIGITAL] 14.6.2 RATS Response (Answer To Select)
@@ -726,13 +728,16 @@ impl Controller<'_> {
                 param: cmd.param(),
             }
             .encode_to_vec()?,
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    async fn t4at_select_response(&mut self, cmd: rf::IsoDepT4ATSelectResponse) -> Result<()> {
+    fn t4at_select_response(
+        &mut self,
+        cmd: &rf::IsoDepT4ATSelectResponse,
+        now: Instant,
+    ) -> Result<()> {
         info!("[{}] t4at_select_response()", self.id);
 
         let RfState::WaitForSelectResponse {
@@ -758,7 +763,7 @@ impl Controller<'_> {
             rf_technology: poll_response.rf_technology,
             rf_interface,
         };
-        self.state.last_rf_received_time = Some(Instant::now());
+        self.state.last_rf_received_time = Some(now);
         self.state.clear_data_segments(nci::ConnId::StaticRf);
 
         // Save the activation parameters for the RF frame interface
@@ -792,13 +797,16 @@ impl Controller<'_> {
                 rats_response: cmd.rats_response().clone(),
             }
             .encode_to_vec()?,
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    async fn deactivate_notification(&mut self, cmd: rf::DeactivateNotification) -> Result<()> {
+    fn deactivate_notification(
+        &mut self,
+        cmd: &rf::DeactivateNotification,
+        now: Instant,
+    ) -> Result<()> {
         use rf::DeactivateType::{Discovery, IdleMode, SleepAfMode, SleepMode};
 
         info!("[{}] deactivate_notification()", self.id);
@@ -831,25 +839,30 @@ impl Controller<'_> {
 
         // Deactivate the active RF interface if applicable.
         if next_state != self.state.rf_state {
+            if self.state.rf_state == RfState::Discovery {
+                self.enter_discovery(now + POLL_INTERVAL);
+            } else {
+                self.clear_discovery_timers();
+            }
+            self.state.last_rf_received_time = None;
             self.state.clear_data_segments(nci::ConnId::StaticRf);
-            self.field_info(rf::FieldStatus::FieldOff, 255).await?;
+            self.field_info(rf::FieldStatus::FieldOff, 255, now)?;
             self.send_control(nci::RfDeactivateNotification {
                 deactivation_type: cmd.type_().into(),
                 deactivation_reason: cmd.reason().into(),
-            })
-            .await?;
+            })?;
         }
 
         Ok(())
     }
 
-    pub(super) async fn receive_rf(&mut self, packet: rf::RfPacket) -> Result<()> {
+    pub(super) fn receive_rf(&mut self, packet: &rf::RfPacket, now: Instant) -> Result<()> {
         use rf::RfPacketChild::{
             Data, DeactivateNotification, FieldInfo, IsoDepT4ATSelectCommand,
             IsoDepT4ATSelectResponse, NfcAPollResponse, PollCommand,
         };
 
-        self.state.last_rf_received_time = Some(Instant::now());
+        self.state.last_rf_received_time = Some(now);
 
         let child = match packet.specialize() {
             Ok(c) => c,
@@ -860,8 +873,8 @@ impl Controller<'_> {
         };
 
         match child {
-            PollCommand(cmd) => self.poll_command(cmd).await,
-            FieldInfo(cmd) => self.field_info(cmd.field_status(), cmd.power_level()).await,
+            PollCommand(ref cmd) => self.poll_command(cmd, now),
+            FieldInfo(cmd) => self.field_info(cmd.field_status(), cmd.power_level(), now),
             NfcAPollResponse(ref cmd) => self.nfca_poll_response(cmd),
             // [NCI] 5.2.2 State RFST_DISCOVERY
             // If discovered by a Remote NFC Endpoint in Listen mode, once the
@@ -869,10 +882,10 @@ impl Controller<'_> {
             // by the configured RF Interface, the NFCC SHALL send
             // RF_INTF_ACTIVATED_NTF (Listen Mode) to the DH and the state is
             // changed to RFST_LISTEN_ACTIVE.
-            IsoDepT4ATSelectCommand(cmd) => self.t4at_select_command(cmd).await,
-            IsoDepT4ATSelectResponse(cmd) => self.t4at_select_response(cmd).await,
-            DeactivateNotification(cmd) => self.deactivate_notification(cmd).await,
-            Data(cmd) => self.data_packet(cmd).await,
+            IsoDepT4ATSelectCommand(ref cmd) => self.t4at_select_command(cmd, now),
+            IsoDepT4ATSelectResponse(ref cmd) => self.t4at_select_response(cmd, now),
+            DeactivateNotification(ref cmd) => self.deactivate_notification(cmd, now),
+            Data(ref cmd) => self.data_packet(cmd, now),
             _ => Ok(()),
         }
     }
@@ -892,6 +905,7 @@ impl Controller<'_> {
         rf_discovery_id: usize,
         rf_protocol: nci::RfProtocolType,
         rf_interface: nci::RfInterfaceType,
+        now: Instant,
     ) -> Result<()> {
         info!("[{}] activate_poll_interface({:?})", self.id, rf_interface);
 
@@ -949,6 +963,8 @@ impl Controller<'_> {
             rf_protocol: rf_protocol.into(),
             rf_technology,
         };
+        self.state.last_rf_received_time = Some(now);
+        self.clear_discovery_timers();
         Ok(())
     }
 }

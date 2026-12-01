@@ -17,6 +17,7 @@ use anyhow::Result;
 use core::time::Duration;
 use log::info;
 use std::convert::TryFrom;
+use std::time::Instant;
 
 use super::{Controller, RfExitFrame, RfState, State};
 
@@ -25,15 +26,17 @@ const EXIT_FRAME_QUALIFIER_TECHNOLOGY_MASK: u8 = 0b0000_0011;
 const EXIT_FRAME_QUALIFIER_PREFIX_MATCHING_MASK: u8 = 0b0001_0000;
 
 impl State {
-    pub(super) fn polling_frame_timestamp(&self) -> [u8; 4] {
-        u32::try_from(self.start_time.elapsed().as_micros() & u128::from(u32::MAX))
-            .expect("masked to 32 bits")
-            .to_be_bytes()
+    pub(super) fn polling_frame_timestamp(&self, now: Instant) -> [u8; 4] {
+        u32::try_from(
+            now.saturating_duration_since(self.start_time).as_micros() & u128::from(u32::MAX),
+        )
+        .expect("masked to 32 bits")
+        .to_be_bytes()
     }
 }
 
-impl Controller<'_> {
-    pub(super) async fn android_caps(&mut self, _cmd: nci::AndroidGetCapsCommand) -> Result<()> {
+impl Controller {
+    pub(super) fn android_caps(&mut self, _cmd: nci::AndroidGetCapsCommand) -> Result<()> {
         info!("[{}] ANDROID_GET_CAPS_CMD", self.id);
         let cap_tlvs = vec![
             nci::CapTlv { t: nci::CapTlvType::PassiveObserverMode, v: vec![2] },
@@ -48,14 +51,14 @@ impl Controller<'_> {
             status: nci::Status::Ok,
             android_version: 0,
             tlvs: cap_tlvs,
-        })
-        .await?;
+        })?;
         Ok(())
     }
 
-    pub(super) async fn android_passive_observe_mode(
+    pub(super) fn android_passive_observe_mode(
         &mut self,
-        cmd: nci::AndroidPassiveObserveModeCommand,
+        cmd: &nci::AndroidPassiveObserveModeCommand,
+        now: Instant,
     ) -> Result<()> {
         info!("[{}] ANDROID_PASSIVE_OBSERVE_MODE_CMD", self.id);
         info!("     Mode: {:?}", cmd.passive_observe_mode());
@@ -68,14 +71,15 @@ impl Controller<'_> {
             };
         self.state.last_observe_mode_state = None;
         self.state.exit_frame_start_time = None;
-        self.send_control(nci::AndroidPassiveObserveModeResponse { status: nci::Status::Ok })
-            .await?;
+        self.sync_observe_mode_timers(now);
+        self.send_control(nci::AndroidPassiveObserveModeResponse { status: nci::Status::Ok })?;
         Ok(())
     }
 
-    pub(super) async fn android_set_passive_observer_tech(
+    pub(super) fn android_set_passive_observer_tech(
         &mut self,
-        cmd: nci::AndroidSetPassiveObserverTechCommand,
+        cmd: &nci::AndroidSetPassiveObserverTechCommand,
+        now: Instant,
     ) -> Result<()> {
         info!("[{}] ANDROID_SET_PASSIVE_OBSERVER_TECH_CMD", self.id);
         info!("     Mask: {:#b}", cmd.tech_mask());
@@ -83,15 +87,15 @@ impl Controller<'_> {
         self.state.passive_observe_mode = cmd.tech_mask();
         self.state.last_observe_mode_state = None;
         self.state.exit_frame_start_time = None;
+        self.sync_observe_mode_timers(now);
 
-        self.send_control(nci::AndroidPassiveObserveModeResponse { status: nci::Status::Ok })
-            .await?;
+        self.send_control(nci::AndroidPassiveObserveModeResponse { status: nci::Status::Ok })?;
         Ok(())
     }
 
-    pub(super) async fn android_query_passive_observe_mode(
+    pub(super) fn android_query_passive_observe_mode(
         &mut self,
-        _cmd: nci::AndroidQueryPassiveObserveModeCommand,
+        _cmd: &nci::AndroidQueryPassiveObserveModeCommand,
     ) -> Result<()> {
         info!("[{}] ANDROID_QUERY_PASSIVE_OBSERVE_MODE_CMD", self.id);
         info!("     Observe mode state: {:#b}", self.state.passive_observe_mode);
@@ -99,14 +103,13 @@ impl Controller<'_> {
         self.send_control(nci::AndroidQueryPassiveObserveModeResponse {
             status: nci::Status::Ok,
             passive_observe_mode: self.state.passive_observe_mode,
-        })
-        .await?;
+        })?;
         Ok(())
     }
 
-    pub(super) async fn android_set_passive_observer_exit_frames(
+    pub(super) fn android_set_passive_observer_exit_frames(
         &mut self,
-        cmd: nci::AndroidSetPassiveObserverExitFrameCommand,
+        cmd: &nci::AndroidSetPassiveObserverExitFrameCommand,
     ) -> Result<()> {
         info!("[{}] ANDROID_SET_PASSIVE_OBSERVER_EXIT_FRAMES_CMD", self.id);
 
@@ -141,14 +144,12 @@ impl Controller<'_> {
 
             self.send_control(nci::AndroidSetPassiveObserverExitFrameResponse {
                 status: nci::Status::Ok,
-            })
-            .await?;
+            })?;
             return Ok(());
         }
         self.send_control(nci::AndroidSetPassiveObserverExitFrameResponse {
             status: nci::Status::SemanticError,
-        })
-        .await?;
+        })?;
         Ok(())
     }
 
