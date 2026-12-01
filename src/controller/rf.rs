@@ -19,14 +19,93 @@ use log::{info, warn};
 use pdl_runtime::Packet;
 use std::time::Instant;
 
-use super::core::MAX_DATA_PACKET_PAYLOAD_SIZE;
+use super::core::{MAX_DATA_PACKET_PAYLOAD_SIZE, MAX_ROUTING_TABLE_SIZE};
 use super::{Controller, RfMode, RfPollResponse, RfState, State};
+
+/// NFCEE ID of the DH in a Listen Mode Routing Table entry.
+pub(super) const DH_ROUTE: u8 = 0x00;
 
 /// Time in milliseconds that Casimir waits for poll responses after
 /// sending a poll command.
 pub(super) const POLL_RESPONSE_TIMEOUT: u64 = 200;
 
 impl State {
+    /// Returns the NFCEE ID that a SELECT command for `aid` received over
+    /// ISO-DEP is routed to, or `None` if the command cannot be routed.
+    ///
+    /// [NCI] 6.3.2 The AID based entries are tried first, then the protocol
+    /// based entry for ISO-DEP. An entry that does not apply to the current
+    /// power state is skipped, unless it blocks routing in that case.
+    pub(super) fn resolve_aid_route(&self, aid: &[u8]) -> Option<u8> {
+        use nci::ListenModeRoutingEntryType::{AidBasedRouting, ProtocolBasedRouting};
+
+        // The value of an entry is the route, the supported power states, and
+        // the AID or protocol to match.
+        let entries = |r#type| {
+            self.listen_routing_table.iter().filter(move |entry| entry.r#type == r#type).filter_map(
+                |entry| match entry.value.as_slice() {
+                    [route, power_states, value @ ..] => {
+                        Some((entry, *route, *power_states, value))
+                    }
+                    _ => None,
+                },
+            )
+        };
+
+        // Prefer an exact match, then the longest entry that is a prefix of
+        // the selected AID, then an entry that the selected AID is a prefix of.
+        // An entry with an empty AID is the default route for all AIDs.
+        let mut aid_entries: Vec<_> = entries(AidBasedRouting)
+            .filter_map(|candidate| {
+                let (entry, .., entry_aid) = candidate;
+                let enabled = |flag| flag == nci::FeatureFlag::Enabled;
+                let rank = if entry_aid == aid {
+                    (3, 0)
+                } else if !entry_aid.is_empty()
+                    && aid.starts_with(entry_aid)
+                    && enabled(entry.match_longer_aids)
+                {
+                    (2, entry_aid.len())
+                } else if !aid.is_empty()
+                    && entry_aid.starts_with(aid)
+                    && enabled(entry.match_shorter_aids)
+                {
+                    (1, 0)
+                } else if entry_aid.is_empty() {
+                    (0, 0)
+                } else {
+                    return None;
+                };
+                Some((rank, candidate))
+            })
+            .collect();
+        aid_entries.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+
+        let iso_dep = [u8::from(nci::RfProtocolType::IsoDep)];
+        let protocol_entries =
+            entries(ProtocolBasedRouting).filter(|(.., value)| *value == iso_dep);
+
+        // [NCI] Table 56: Value Field for Power State.
+        let power_state = match self.power_sub_state {
+            nci::PowerState::SwitchedOnState => 0x01,
+            nci::PowerState::SwitchedOnSubstate1 => 0x08,
+            nci::PowerState::SwitchedOnSubstate2 => 0x10,
+            nci::PowerState::SwitchedOnSubstate3 => 0x20,
+        };
+
+        for (entry, route, power_states, _) in
+            aid_entries.into_iter().map(|(_, candidate)| candidate).chain(protocol_entries)
+        {
+            if power_states & power_state != 0 {
+                return Some(route);
+            }
+            if entry.routing_blocked_for_unsupported_power_modes == nci::FeatureFlag::Enabled {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Craft the NFCID1 used by this instance in NFC-A poll responses.
     /// Returns a dynamically generated NFCID1 (4 byte long and starts with 08h).
     pub(super) fn nfcid1(&self) -> Vec<u8> {
@@ -101,9 +180,41 @@ impl Controller<'_> {
 
     pub(super) async fn rf_set_listen_mode_routing(
         &mut self,
-        _cmd: nci::RfSetListenModeRoutingCommand,
+        cmd: nci::RfSetListenModeRoutingCommand,
     ) -> Result<()> {
         info!("[{}] RF_SET_LISTEN_MODE_ROUTING_CMD", self.id);
+
+        // [NCI] 6.3.2 The routing table can be sent in several commands; it
+        // replaces the current table when the last command is received.
+        // Reject configurations exceeding Max Routing Table Size or the
+        // 8-bit entry count of RF_GET_LISTEN_MODE_ROUTING_RSP and clear
+        // both tables as required on configuration failure.
+        let entry_count =
+            self.state.pending_listen_routing_table.len() + cmd.routing_entries().len();
+        let table_size: usize = self
+            .state
+            .pending_listen_routing_table
+            .iter()
+            .chain(cmd.routing_entries())
+            .map(|entry| 2 + entry.value.len())
+            .sum();
+        if entry_count > usize::from(u8::MAX) || table_size > usize::from(MAX_ROUTING_TABLE_SIZE) {
+            warn!(
+                "[{}] listen mode routing table exceeds limits ({table_size} bytes, {entry_count} entries)",
+                self.id
+            );
+            self.state.pending_listen_routing_table.clear();
+            self.state.listen_routing_table.clear();
+            self.send_control(nci::RfSetListenModeRoutingResponse { status: nci::Status::Failed })
+                .await?;
+            return Ok(());
+        }
+
+        self.state.pending_listen_routing_table.extend_from_slice(cmd.routing_entries());
+        if cmd.more_to_follow() == 0 {
+            self.state.listen_routing_table =
+                std::mem::take(&mut self.state.pending_listen_routing_table);
+        }
 
         self.send_control(nci::RfSetListenModeRoutingResponse { status: nci::Status::Ok }).await?;
 
@@ -119,7 +230,7 @@ impl Controller<'_> {
         self.send_control(nci::RfGetListenModeRoutingResponse {
             status: nci::Status::Ok,
             more_to_follow: 0,
-            routing_entries: vec![],
+            routing_entries: self.state.listen_routing_table.clone(),
         })
         .await?;
 
@@ -254,6 +365,7 @@ impl Controller<'_> {
         // Update the state now to prevent interface activation from
         // completing if a remote device is being selected.
         (next_state, self.state.rf_state) = (self.state.rf_state, next_state);
+        self.state.clear_data_segments(nci::ConnId::StaticRf);
 
         self.send_control(nci::RfDeactivateResponse { status }).await?;
 
@@ -567,6 +679,7 @@ impl Controller<'_> {
             rf_interface: nci::RfInterfaceType::IsoDep,
         };
         self.state.last_rf_received_time = Some(Instant::now());
+        self.state.clear_data_segments(nci::ConnId::StaticRf);
 
         // [DIGITAL] 14.6.2 RATS Response (Answer To Select)
         // Construct the response from the values passed in the configuration
@@ -646,6 +759,7 @@ impl Controller<'_> {
             rf_interface,
         };
         self.state.last_rf_received_time = Some(Instant::now());
+        self.state.clear_data_segments(nci::ConnId::StaticRf);
 
         // Save the activation parameters for the RF frame interface
         // implementation. Note: TL is not included in the RATS response
@@ -717,6 +831,7 @@ impl Controller<'_> {
 
         // Deactivate the active RF interface if applicable.
         if next_state != self.state.rf_state {
+            self.state.clear_data_segments(nci::ConnId::StaticRf);
             self.field_info(rf::FieldStatus::FieldOff, 255).await?;
             self.send_control(nci::RfDeactivateNotification {
                 deactivation_type: cmd.type_().into(),

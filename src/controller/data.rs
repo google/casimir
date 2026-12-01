@@ -17,7 +17,16 @@ use anyhow::Result;
 use log::{info, warn};
 use std::time::Instant;
 
+use super::rf::DH_ROUTE;
 use super::{Controller, RfState};
+
+/// Returns the AID selected by a SELECT by DF name command APDU.
+fn select_aid(apdu: &[u8]) -> Option<&[u8]> {
+    match apdu {
+        [_cla, 0xA4, 0x04, _p2, lc, data @ ..] => data.get(..usize::from(*lc)),
+        _ => None,
+    }
+}
 
 impl Controller<'_> {
     async fn rf_conn_data(&mut self, packet: nci::DataPacket) -> Result<()> {
@@ -171,45 +180,35 @@ impl Controller<'_> {
             ) if data.sender() == id && data.technology() == rf_technology => {
                 if matches!(self.state.rf_state, RfState::ListenActive { .. }) {
                     let payload = data.data();
+                    let respond = |data| rf::Data {
+                        receiver: id,
+                        sender: self.id,
+                        bitrate: rf::BitRate::BitRate106KbitS,
+                        power_level: 255,
+                        protocol: rf::Protocol::IsoDep,
+                        technology: rf_technology,
+                        data,
+                    };
 
-                    // Autonomous NFCC T4T Presence Check / NDEF probe fast-path
-                    let is_gesture_exchange = payload.len() >= 11
-                        && payload.starts_with(&[0x00, 0xA4, 0x04, 0x00])
-                        && payload
-                            .get(5..)
-                            .is_some_and(|s| s.starts_with(&[0xA0, 0x00, 0x00, 0x04, 0x76, 0x09]));
+                    // An empty frame is a presence check of the ISO-DEP link.
+                    // It is answered by the NFCC and never sent to the DH.
+                    if payload.is_empty() {
+                        self.state.last_rf_received_time = Some(Instant::now());
+                        self.send_rf(respond(vec![]))?;
+                        return Ok(());
+                    }
 
-                    if !is_gesture_exchange {
-                        if payload.starts_with(&[0x00, 0xA4, 0x04, 0x00, 0x07, 0xD2, 0x76])
-                            || payload.starts_with(&[0x00, 0xA4, 0x00])
-                            || payload.starts_with(&[0x00, 0xB0])
-                        {
-                            self.state.last_rf_received_time = Some(Instant::now());
-                            self.send_rf(rf::Data {
-                                receiver: id,
-                                sender: self.id,
-                                bitrate: rf::BitRate::BitRate106KbitS,
-                                power_level: 255,
-                                protocol: rf::Protocol::IsoDep,
-                                technology: rf_technology,
-                                data: vec![0x6A, 0x82],
-                            })?;
-                            return Ok(());
-                        }
-
-                        if payload.is_empty() {
-                            self.state.last_rf_received_time = Some(Instant::now());
-                            self.send_rf(rf::Data {
-                                receiver: id,
-                                sender: self.id,
-                                bitrate: rf::BitRate::BitRate106KbitS,
-                                power_level: 255,
-                                protocol: rf::Protocol::IsoDep,
-                                technology: rf_technology,
-                                data: vec![],
-                            })?;
-                            return Ok(());
-                        }
+                    // [NCI] 6.3.2 Check that a SELECT AID command has a route
+                    // to the DH. All other commands are forwarded to the DH,
+                    // the only emulated endpoint.
+                    if let Some(aid) = select_aid(payload)
+                        .filter(|aid| self.state.resolve_aid_route(aid) != Some(DH_ROUTE))
+                    {
+                        info!("[{}] no route to the DH for AID {:02x?}", self.id, aid);
+                        self.state.last_rf_received_time = Some(Instant::now());
+                        // File or application not found.
+                        self.send_rf(respond(vec![0x6A, 0x82]))?;
+                        return Ok(());
                     }
                 }
                 self.state.last_rf_received_time = Some(Instant::now());

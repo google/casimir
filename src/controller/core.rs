@@ -25,7 +25,7 @@ const MANUFACTURER_SPECIFIC_INFORMATION: [u8; 26] =
     [5, 3, 3, 19, 4, 25, 1, 7, 0, 0, 68, 100, 214, 0, 0, 90, 172, 0, 0, 0, 1, 44, 176, 153, 243, 0];
 
 pub(super) const MAX_LOGICAL_CONNECTIONS: u8 = 2;
-const MAX_ROUTING_TABLE_SIZE: u16 = 512;
+pub(super) const MAX_ROUTING_TABLE_SIZE: u16 = 512;
 const MAX_CONTROL_PACKET_PAYLOAD_SIZE: u8 = 255;
 pub(super) const MAX_DATA_PACKET_PAYLOAD_SIZE: u8 = 255;
 const NUMBER_OF_CREDITS: u8 = 1;
@@ -40,6 +40,7 @@ impl Controller<'_> {
             nci::ResetType::KeepConfig => (),
             nci::ResetType::ResetConfig => {
                 self.state.config_parameters = ConfigParameters::default();
+                self.state.listen_routing_table.clear();
             }
         }
 
@@ -49,6 +50,11 @@ impl Controller<'_> {
         self.state.discover_configuration.clear();
         self.state.rf_state = RfState::Idle;
         self.state.rf_poll_responses.clear();
+        for segments in &mut self.state.data_segments {
+            segments.clear();
+        }
+        self.state.pending_listen_routing_table.clear();
+        self.state.power_sub_state = nci::PowerState::SwitchedOnState;
 
         self.send_control(nci::CoreResetResponse { status: nci::Status::Ok }).await?;
 
@@ -332,6 +338,10 @@ impl Controller<'_> {
             }
         };
 
+        if status == nci::Status::Ok {
+            self.state.clear_data_segments(cmd.conn_id());
+        }
+
         self.send_control(nci::CoreConnCloseResponse { status }).await?;
 
         Ok(())
@@ -344,6 +354,7 @@ impl Controller<'_> {
         info!("[{}] CORE_SET_POWER_SUB_STATE_CMD", self.id);
         info!("         State: {:?}", cmd.power_state());
 
+        self.state.power_sub_state = cmd.power_state();
         self.send_control(nci::CoreSetPowerSubStateResponse { status: nci::Status::Ok }).await?;
 
         Ok(())
