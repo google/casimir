@@ -18,15 +18,14 @@ use log::{info, warn};
 
 use super::{Controller, NfceeState};
 
-impl Controller<'_> {
-    pub(super) async fn nfcee_discover(&mut self, _cmd: nci::NfceeDiscoverCommand) -> Result<()> {
+impl Controller {
+    pub(super) fn nfcee_discover(&mut self, _cmd: nci::NfceeDiscoverCommand) -> Result<()> {
         info!("[{}] NFCEE_DISCOVER_CMD", self.id);
 
         self.send_control(nci::NfceeDiscoverResponse {
             status: nci::Status::Ok,
             number_of_nfcees: 1,
-        })
-        .await?;
+        })?;
 
         self.send_control(nci::NfceeDiscoverNotification {
             nfcee_id: nci::NfceeId::hci_nfcee(0x86),
@@ -37,20 +36,19 @@ impl Controller<'_> {
                 value: vec![0xc0],
             }],
             nfcee_supply_power: nci::NfceeSupplyPower::NfccHasNoControl,
-        })
-        .await?;
+        })?;
 
         Ok(())
     }
 
-    pub(super) async fn nfcee_mode_set(&mut self, cmd: nci::NfceeModeSetCommand) -> Result<()> {
+    pub(super) fn nfcee_mode_set(&mut self, cmd: &nci::NfceeModeSetCommand) -> Result<()> {
         info!("[{}] NFCEE_MODE_SET_CMD", self.id);
         info!("         NFCEE ID: {:?}", cmd.nfcee_id());
         info!("         NFCEE Mode: {:?}", cmd.nfcee_mode());
 
         if cmd.nfcee_id() != nci::NfceeId::hci_nfcee(0x86) {
             warn!("[{}] nfcee_mode_set with invalid nfcee_id", self.id);
-            self.send_control(nci::NfceeModeSetResponse { status: nci::Status::Ok }).await?;
+            self.send_control(nci::NfceeModeSetResponse { status: nci::Status::Ok })?;
             return Ok(());
         }
 
@@ -59,9 +57,9 @@ impl Controller<'_> {
             nci::NfceeMode::Disable => NfceeState::Disabled,
         };
 
-        self.send_control(nci::NfceeModeSetResponse { status: nci::Status::Ok }).await?;
+        self.send_control(nci::NfceeModeSetResponse { status: nci::Status::Ok })?;
 
-        self.send_control(nci::NfceeModeSetNotification { status: nci::Status::Ok }).await?;
+        self.send_control(nci::NfceeModeSetNotification { status: nci::Status::Ok })?;
 
         if self.state.nfcee_state == NfceeState::Enabled {
             // Android host stack expects this notification to know when the
@@ -72,8 +70,7 @@ impl Controller<'_> {
                 conn_id: nci::ConnId::StaticHci,
                 cr: 0,
                 payload: vec![0x81, 0x43, 0xc0, 0x01],
-            })
-            .await?;
+            })?;
 
             self.send_control(nci::RfNfceeDiscoveryReqNotification {
                 information_entries: vec![
@@ -96,8 +93,7 @@ impl Controller<'_> {
                         rf_protocol: nci::RfProtocolType::IsoDep,
                     },
                 ],
-            })
-            .await?;
+            })?;
         }
 
         Ok(())

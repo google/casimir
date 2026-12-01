@@ -25,6 +25,7 @@
 )]
 
 use anyhow::Result;
+use futures::StreamExt;
 use log::warn;
 use pdl_runtime::Packet;
 use std::future::Future;
@@ -126,19 +127,59 @@ impl Device {
         nci_tx: impl AsyncWrite + Send + 'static,
         controller_rf_tx: mpsc::UnboundedSender<rf::RfPacket>,
     ) -> Device {
-        let (rf_tx, rf_rx) = mpsc::unbounded_channel();
+        let (rf_tx, mut rf_rx) = mpsc::unbounded_channel();
         Device {
             id,
             rf_tx,
             task: Box::pin(async move {
-                Controller::run(
-                    id,
-                    pin!(nci::Reader::new(nci_rx).into_stream()),
-                    nci::Writer::new(nci_tx),
-                    rf_rx,
-                    controller_rf_tx,
-                )
-                .await
+                let mut controller = Controller::new(id, tokio::time::Instant::now().into_std());
+                let mut nci_stream = pin!(nci::Reader::new(nci_rx).into_stream());
+                let mut nci_writer = pin!(nci_tx);
+
+                loop {
+                    let tick = async {
+                        match controller.next_deadline() {
+                            Some(deadline) => {
+                                tokio::time::sleep_until(deadline.into()).await;
+                                deadline
+                            }
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        segment = nci_stream.next() => {
+                            let segment = match segment {
+                                Some(Ok(segment)) => segment,
+                                Some(Err(err)) => return Err(err),
+                                None => return Err(anyhow::anyhow!("nci channel closed")),
+                            };
+                            controller.handle_nci(
+                                &segment,
+                                tokio::time::Instant::now().into_std(),
+                            )?;
+                        }
+                        rf_packet = rf_rx.recv() => {
+                            let rf_packet = rf_packet
+                                .ok_or_else(|| anyhow::anyhow!("rf_rx channel closed"))?;
+                            controller.handle_rf(
+                                &rf_packet,
+                                tokio::time::Instant::now().into_std(),
+                            )?;
+                        }
+                        deadline = tick => {
+                            controller.tick(
+                                tokio::time::Instant::now().into_std().max(deadline),
+                            )?;
+                        }
+                    }
+
+                    for packet in controller.drain_rf() {
+                        controller_rf_tx.send(packet)?;
+                    }
+                    for segment in controller.drain_nci() {
+                        nci_writer.write_all(&segment).await?;
+                    }
+                }
             }),
         }
     }
@@ -320,5 +361,73 @@ impl Future for Scene {
         }
         self.waker = Some(cx.waker().clone());
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_scene_nci_device_handles_core_reset_and_rf_poll() {
+        let mut scene = Scene::new();
+        let (host_nci, controller_nci) = tokio::io::duplex(4096);
+        let (host_rx, host_tx) = tokio::io::split(host_nci);
+        let mut host_reader = nci::Reader::new(host_rx);
+        let mut host_writer = nci::Writer::new(host_tx);
+
+        let (nci_rx, nci_tx) = tokio::io::split(controller_nci);
+        scene.add_device(|id, rf_tx| Device::nci(id, nci_rx, nci_tx, rf_tx)).unwrap();
+
+        let (peer_rf_tx, mut peer_rf_rx) = mpsc::unbounded_channel();
+        let (controller_rf_tx, mut controller_rf_rx) = mpsc::unbounded_channel();
+        scene
+            .add_device(move |id, _scene_rf_tx| {
+                let task = Box::pin(async move {
+                    while let Some(pkt) = peer_rf_rx.recv().await {
+                        controller_rf_tx.send(pkt)?;
+                    }
+                    Ok(())
+                });
+                Device { id, rf_tx: peer_rf_tx, task }
+            })
+            .unwrap();
+
+        let scene_task = tokio::spawn(scene);
+        let timeout = Duration::from_secs(2);
+
+        let reset: nci::ControlPacket =
+            nci::CoreResetCommand { reset_type: nci::ResetType::ResetConfig }.try_into().unwrap();
+        host_writer.write(&reset.encode_to_vec().unwrap()).await.unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(timeout, host_reader.read()).await.unwrap().unwrap()[..2],
+            [0x40, 0x00]
+        );
+        assert_eq!(
+            tokio::time::timeout(timeout, host_reader.read()).await.unwrap().unwrap()[..2],
+            [0x60, 0x00]
+        );
+
+        // Start poll discovery and observe the PollCommand forwarded across Scene.
+        let discover: nci::ControlPacket = nci::RfDiscoverCommand {
+            configurations: vec![nci::DiscoverConfiguration {
+                technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                discovery_frequency: 1,
+            }],
+        }
+        .try_into()
+        .unwrap();
+        host_writer.write(&discover.encode_to_vec().unwrap()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(timeout, host_reader.read()).await.unwrap().unwrap()[..2],
+            [0x41, 0x03]
+        );
+
+        let rf_pkt = tokio::time::timeout(timeout, controller_rf_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(rf_pkt.specialize().unwrap(), rf::RfPacketChild::PollCommand(_)));
+
+        scene_task.abort();
     }
 }
