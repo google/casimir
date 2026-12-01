@@ -13,10 +13,9 @@
 // limitations under the License.
 
 use crate::packets::nci;
-use anyhow::Result;
 use log::{info, warn};
 
-use super::{Controller, NfceeState};
+use super::{Controller, NfceeState, Result};
 
 impl Controller<'_> {
     pub(super) async fn nfcee_discover(&mut self, _cmd: nci::NfceeDiscoverCommand) -> Result<()> {

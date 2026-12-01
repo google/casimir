@@ -13,7 +13,18 @@
 // limitations under the License.
 
 use crate::packets::nci;
-use anyhow::Result;
+
+#[derive(thiserror::Error, Clone, Copy, Debug)]
+pub(super) enum ConfigError {
+    #[error("unknown config parameter ID")]
+    UnknownParameter,
+    #[error("read-only config parameter")]
+    ReadOnlyParameter,
+    #[error("invalid config parameter length")]
+    InvalidLength(#[from] std::array::TryFromSliceError),
+}
+
+type Result<T> = std::result::Result<T, ConfigError>;
 
 /// Read-only configuration parameters
 const PB_ATTRIB_PARAM1: u8 = 0x00;
@@ -191,7 +202,7 @@ impl ConfigParameters {
             nci::ConfigParameterId::NfcdepOp => Ok(vec![self.nfcdep_op]),
             nci::ConfigParameterId::LlcpVersion => Ok(vec![self.llcp_version]),
             nci::ConfigParameterId::NfccConfigControl => Ok(vec![self.nfcc_config_control]),
-            _ => Err(anyhow::anyhow!("unknown config parameter ID")),
+            _ => Err(ConfigError::UnknownParameter),
         }
     }
 
@@ -381,7 +392,7 @@ impl ConfigParameters {
                 self.lf_t3t_pmm_default = value.try_into()?;
                 Ok(())
             }
-            nci::ConfigParameterId::LfT3tMax => Err(anyhow::anyhow!("read-only config parameter")),
+            nci::ConfigParameterId::LfT3tMax => Err(ConfigError::ReadOnlyParameter),
             nci::ConfigParameterId::LfT3tFlags => {
                 self.lf_t3t_flags = u16::from_le_bytes(value.try_into()?);
                 Ok(())
@@ -450,7 +461,7 @@ impl ConfigParameters {
                 self.nfcc_config_control = u8::from_le_bytes(value.try_into()?);
                 Ok(())
             }
-            _ => Err(anyhow::anyhow!("unknown config parameter ID")),
+            _ => Err(ConfigError::UnknownParameter),
         }
     }
 }

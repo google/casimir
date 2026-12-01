@@ -14,13 +14,12 @@
 
 use crate::crc;
 use crate::packets::{nci, rf};
-use anyhow::Result;
 use log::{info, warn};
 use pdl_runtime::Packet;
 use std::time::Instant;
 
 use super::core::{MAX_DATA_PACKET_PAYLOAD_SIZE, MAX_ROUTING_TABLE_SIZE};
-use super::{Controller, RfMode, RfPollResponse, RfState, State};
+use super::{Controller, Error, Result, RfMode, RfPollResponse, RfState, State};
 
 /// NFCEE ID of the DH in a Listen Mode Routing Table entry.
 pub(super) const DH_ROUTE: u8 = 0x00;
@@ -506,9 +505,7 @@ impl Controller<'_> {
                 let exit_frame_type = match technology {
                     rf::Technology::NfcA => 0x00,
                     rf::Technology::NfcB => 0x01,
-                    _ => anyhow::bail!(
-                        "unsupported technology {technology:?} for passive observer exit frame"
-                    ),
+                    _ => return Err(Error::UnsupportedExitFrameTechnology(technology)),
                 };
                 self.state.last_observe_mode_state = Some(self.state.passive_observe_mode);
                 self.state.passive_observe_mode = nci::PassiveObserveMode::Disable.into();
@@ -641,10 +638,7 @@ impl Controller<'_> {
             4 => 0x00,
             7 => 0x40,
             10 => 0x80,
-            _ => anyhow::bail!(
-                "received NFC-A poll response with invalid NFCID1 length: {}",
-                cmd.nfcid1().len()
-            ),
+            len => return Err(Error::InvalidNfcid1Length(len)),
         } | u16::from(cmd.bit_frame_sdd());
 
         for rf_protocol in rf_protocols {
@@ -758,7 +752,7 @@ impl Controller<'_> {
         }
 
         let Some(poll_response) = self.state.rf_poll_responses.get(rf_discovery_id) else {
-            anyhow::bail!("invalid rf_discovery_id {rf_discovery_id}");
+            return Err(Error::InvalidRfDiscoveryId(rf_discovery_id));
         };
         let rf_technology_specific_parameters =
             poll_response.rf_technology_specific_parameters.clone();
@@ -908,7 +902,7 @@ impl Controller<'_> {
             .state
             .rf_poll_responses
             .get(rf_discovery_id)
-            .ok_or_else(|| anyhow::anyhow!("invalid rf_discovery_id {rf_discovery_id}"))?;
+            .ok_or(Error::InvalidRfDiscoveryId(rf_discovery_id))?;
         let rf_technology = poll_response.rf_technology;
         let receiver_id = poll_response.id;
         match (rf_protocol, rf_technology) {
@@ -945,9 +939,10 @@ impl Controller<'_> {
                 })?;
             }
             _ => {
-                anyhow::bail!(
-                    "unsupported combination of RF protocol {rf_protocol:?} and technology {rf_technology:?}"
-                )
+                return Err(Error::UnsupportedProtocolTechnology {
+                    protocol: rf_protocol,
+                    technology: rf_technology,
+                });
             }
         }
 

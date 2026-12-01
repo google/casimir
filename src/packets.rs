@@ -14,6 +14,26 @@
 
 //! Packet parsers and serializers.
 
+/// Error returned when an NCI packet is shorter than its 3-byte common header.
+#[derive(thiserror::Error, Clone, Copy, Debug, Eq, PartialEq)]
+#[error("NCI packet shorter than 3-byte header")]
+pub struct PacketTooShort;
+
+/// Error returned by packet framing and serialization helpers.
+#[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Underlying I/O error while reading or writing a packet stream.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Failed to decode an NCI packet header.
+    #[error(transparent)]
+    Decode(#[from] pdl_runtime::DecodeError),
+    /// NCI packet was shorter than the 3-byte common header.
+    #[error(transparent)]
+    PacketTooShort(#[from] PacketTooShort),
+}
+
 /// NCI packet parser and serializer.
 pub mod nci {
     #[allow(
@@ -113,7 +133,7 @@ pub mod nci {
         /// reader. Segmented packets are not re-assembled: the receiver needs
         /// to see each segment of a Data Message to grant credits to the
         /// sender, which waits for them before sending the next segment.
-        pub async fn read(&mut self) -> anyhow::Result<Vec<u8>> {
+        pub async fn read(&mut self) -> Result<Vec<u8>, super::Error> {
             use tokio::io::AsyncReadExt;
 
             const HEADER_SIZE: usize = 3;
@@ -132,7 +152,7 @@ pub mod nci {
         }
 
         /// Convert this reader into a stream of NCI packet segments.
-        pub fn into_stream(self) -> impl Stream<Item = anyhow::Result<Vec<u8>>> + Send {
+        pub fn into_stream(self) -> impl Stream<Item = Result<Vec<u8>, super::Error>> + Send {
             stream::try_unfold(self, |mut reader| async move {
                 Ok(Some((reader.read().await?, reader)))
             })
@@ -140,7 +160,8 @@ pub mod nci {
     }
 
     /// A mutable reference to the stream returned by `into_stream`.
-    pub type StreamRefMut<'a> = Pin<&'a mut (dyn Stream<Item = anyhow::Result<Vec<u8>>> + Send)>;
+    pub type StreamRefMut<'a> =
+        Pin<&'a mut (dyn Stream<Item = Result<Vec<u8>, super::Error>> + Send)>;
 
     impl Writer {
         /// Create an NCI writer from an NCI transport.
@@ -150,25 +171,24 @@ pub mod nci {
 
         /// Write a single NCI packet to the writer. The packet is automatically
         /// segmented if the payload exceeds the maximum size limit.
-        pub async fn write(&mut self, packet: &[u8]) -> anyhow::Result<()> {
+        pub async fn write(&mut self, packet: &[u8]) -> Result<(), super::Error> {
             use tokio::io::AsyncWriteExt;
 
             let Some((&[mt_gid, byte1, _], mut packet)) = packet.split_first_chunk::<3>() else {
-                anyhow::bail!("NCI packet shorter than 3-byte header");
+                return Err(super::PacketTooShort.into());
             };
 
             loop {
                 // Update header with framing information.
-                let chunk_length = std::cmp::min(255, packet.len());
-                let pbf = if chunk_length < packet.len() {
+                let chunk_length = u8::try_from(packet.len()).unwrap_or(u8::MAX);
+                let pbf = if usize::from(chunk_length) < packet.len() {
                     PacketBoundaryFlag::Incomplete
                 } else {
                     PacketBoundaryFlag::CompleteOrFinal
                 };
-                let header_bytes =
-                    [(mt_gid & !PBF_MASK) | ((pbf as u8) << 4), byte1, u8::try_from(chunk_length)?];
+                let header_bytes = [(mt_gid & !PBF_MASK) | ((pbf as u8) << 4), byte1, chunk_length];
 
-                let (chunk, rest) = packet.split_at(chunk_length);
+                let (chunk, rest) = packet.split_at(usize::from(chunk_length));
 
                 // Write the header and payload segment bytes.
                 self.socket.write_all(&header_bytes).await?;

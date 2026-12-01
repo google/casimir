@@ -24,7 +24,6 @@
     )
 )]
 
-use anyhow::Result;
 use log::warn;
 use pdl_runtime::Packet;
 use std::future::Future;
@@ -40,6 +39,42 @@ pub mod packets;
 
 use controller::Controller;
 use packets::{nci, rf};
+
+/// Error returned by Casimir device transports and scene operations.
+#[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Underlying I/O stream error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Integer conversion overflow.
+    #[error(transparent)]
+    TryFromInt(#[from] std::num::TryFromIntError),
+    /// Packet decoding failure.
+    #[error(transparent)]
+    Decode(#[from] pdl_runtime::DecodeError),
+    /// Packet encoding failure.
+    #[error(transparent)]
+    Encode(#[from] pdl_runtime::EncodeError),
+    /// Controller execution error.
+    #[error(transparent)]
+    Controller(#[from] controller::Error),
+    /// Failed to forward an RF packet to the scene channel.
+    #[error(transparent)]
+    RfSend(#[from] mpsc::error::SendError<rf::RfPacket>),
+    /// Incoming RF channel closed.
+    #[error("rf_rx channel closed")]
+    RfChannelClosed,
+    /// RF packet did not contain the 2-byte sender ID header.
+    #[error("RF packet shorter than 2-byte sender header")]
+    RfPacketTooShort,
+    /// Scene already contains `MAX_DEVICES` connected devices.
+    #[error("max number of connections reached")]
+    MaxConnectionsReached,
+}
+
+/// Result returned by Casimir device and scene operations.
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// The maximum number of devices supported by the emulator.
 pub const MAX_DEVICES: usize = 128;
@@ -139,6 +174,7 @@ impl Device {
                     controller_rf_tx,
                 )
                 .await
+                .map_err(Into::into)
             }),
         }
     }
@@ -168,7 +204,7 @@ impl Device {
                             // applied to the unparsed packet.
                             let mut packet_bytes = rf_reader.read().await?;
                             let Some(sender_bytes) = packet_bytes.first_chunk_mut::<2>() else {
-                                anyhow::bail!("RF packet shorter than 2-byte sender header");
+                                return Err(Error::RfPacketTooShort);
                             };
                             *sender_bytes = id.to_le_bytes();
 
@@ -182,10 +218,7 @@ impl Device {
                     async {
                         loop {
                             // Forward the packet to the socket connection.
-                            let packet = rf_rx
-                                .recv()
-                                .await
-                                .ok_or(anyhow::anyhow!("rf_rx channel closed"))?;
+                            let packet = rf_rx.recv().await.ok_or(Error::RfChannelClosed)?;
                             rf_writer.write(&packet.encode_to_vec()?).await?;
                         }
                     },
@@ -242,7 +275,7 @@ impl Scene {
                 return Ok(Id::try_from(n)?);
             }
         }
-        Err(anyhow::anyhow!("max number of connections reached"))
+        Err(Error::MaxConnectionsReached)
     }
 
     /// Disconnect a device from the scene.

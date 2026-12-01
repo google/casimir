@@ -24,16 +24,27 @@
     )
 )]
 
-use anyhow::Result;
 use argh::FromArgs;
 use casimir::{Device, Scene};
-use command_fds::inherited::{init_inherited_fds, take_fd_ownership};
+use command_fds::inherited::{InheritedFdError, init_inherited_fds, take_fd_ownership};
 use log::{error, info};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
+use std::process::ExitCode;
+use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::select;
+
+#[derive(Error, Debug)]
+enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    ConflictingArgs(&'static str),
+    #[error(transparent)]
+    InheritedFd(#[from] InheritedFdError),
+}
 
 #[derive(FromArgs, Debug)]
 /// Nfc emulator.
@@ -62,7 +73,10 @@ enum Listener {
 impl Listener {
     async fn accept_split(
         &self,
-    ) -> Result<(Pin<Box<dyn AsyncRead + Send>>, Pin<Box<dyn AsyncWrite + Send>>, String)> {
+    ) -> Result<
+        (Pin<Box<dyn AsyncRead + Send>>, Pin<Box<dyn AsyncWrite + Send>>, String),
+        std::io::Error,
+    > {
         match self {
             Listener::Tcp(tcp) => {
                 let (socket, addr) = tcp.accept().await?;
@@ -79,7 +93,7 @@ impl Listener {
 }
 
 #[tokio::main]
-async fn run() -> Result<()> {
+async fn run() -> Result<(), Error> {
     env_logger::init_from_env(
         env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "debug"),
     );
@@ -102,7 +116,11 @@ async fn run() -> Result<()> {
             info!("Listening for NCI connections at address {nci_addr}");
             Listener::Tcp(nci_listener)
         }
-        _ => anyhow::bail!("Specify at most one of `--nci-port` and `--nci-unix-fd`."),
+        _ => {
+            return Err(Error::ConflictingArgs(
+                "Specify at most one of `--nci-port` and `--nci-unix-fd`.",
+            ));
+        }
     };
 
     let rf_listener = match (opt.rf_port, opt.rf_unix_fd) {
@@ -121,7 +139,11 @@ async fn run() -> Result<()> {
             info!("Listening for RF connections at address {rf_addr}");
             Listener::Tcp(rf_listener)
         }
-        _ => anyhow::bail!("Specify at most one of `--rf-port` and `--rf-unix-fd`"),
+        _ => {
+            return Err(Error::ConflictingArgs(
+                "Specify at most one of `--rf-port` and `--rf-unix-fd`.",
+            ));
+        }
     };
 
     let mut scene = Scene::new();
@@ -149,8 +171,16 @@ async fn run() -> Result<()> {
 }
 
 #[allow(unsafe_code)]
-fn main() -> Result<()> {
-    // Safety: First function call in the `main` function, before any other library calls
-    unsafe { init_inherited_fds()? };
-    run()
+fn main() -> ExitCode {
+    // SAFETY: First function call in the `main` function, before any other library calls.
+    if let Err(err) = unsafe { init_inherited_fds() }.map_err(Error::from).and_then(|()| run()) {
+        eprintln!("Error: {err}");
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            eprintln!("Caused by: {cause}");
+            source = cause.source();
+        }
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

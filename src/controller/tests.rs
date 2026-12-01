@@ -1011,7 +1011,7 @@ fn test_reassemble_rejects_mismatched_continuation_headers() {
 
         let h2 = nci::PacketHeader::decode_full(&seg2).unwrap();
         let err = reassemble(&mut buf, seg2, &[0xbb], &h2).unwrap_err();
-        assert!(err.to_string().contains("mismatched NCI continuation"), "{label}: {err}");
+        assert!(matches!(err, ReassembleError::MismatchedContinuation { .. }), "{label}: {err}");
         assert_eq!(buf, SegmentBuffer::default());
     }
 }
@@ -1042,7 +1042,7 @@ fn test_reassemble_rejects_oversized_packet() {
     let over_hdr = [0x20, 0x01, 253];
     let over = nci::PacketHeader::decode_full(&over_hdr).unwrap();
     let err = reassemble(&mut buf, over_hdr, &[0x55; 253], &over).unwrap_err();
-    assert!(err.to_string().contains("maximum reassembled size"), "{err}");
+    assert!(matches!(err, ReassembleError::OversizedPacket { .. }), "{err}");
     assert_eq!(buf, SegmentBuffer::default());
 }
 
@@ -1486,17 +1486,10 @@ const DEFAULT_BIT_FRAME_SDD: u8 = 0x08;
 const RATS_RESPONSE_BYTES: [u8; 5] = [0x05, 0x78, 0x80, 0x71, 0x02];
 const SAMPLE_APDU: [u8; 2] = [0x90, 0x00];
 
-fn shift_inactivity_timer(controller: &mut Controller<'_>, elapsed: Duration) -> Result<()> {
-    let last_rx = controller
-        .state
-        .last_rf_received_time
-        .ok_or_else(|| anyhow::anyhow!("inactivity timer is not armed"))?;
-    controller.state.last_rf_received_time = Some(
-        last_rx
-            .checked_sub(elapsed)
-            .ok_or_else(|| anyhow::anyhow!("elapsed exceeds current time"))?,
-    );
-    Ok(())
+fn shift_inactivity_timer(controller: &mut Controller<'_>, elapsed: Duration) {
+    let last_rx = controller.state.last_rf_received_time.expect("inactivity timer is not armed");
+    controller.state.last_rf_received_time =
+        Some(last_rx.checked_sub(elapsed).expect("elapsed exceeds current time"));
 }
 
 async fn read_nci_packet(peers: &mut Peers) -> Vec<u8> {
@@ -1606,9 +1599,9 @@ async fn enter_listen_active(peers: &mut Peers, nfcc: &mut Controller<'_>) {
 async fn assert_poll_active_watchdog_ignores_packet(packet: rf::RfPacket) -> Result<()> {
     let (mut peers, mut nfcc) = setup();
     enter_poll_active(&mut peers, &mut nfcc).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.receive_rf(packet).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.tick().await?;
     assert_eq!(nfcc.state.rf_state, RfState::Discovery);
     assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
@@ -1618,9 +1611,9 @@ async fn assert_poll_active_watchdog_ignores_packet(packet: rf::RfPacket) -> Res
 async fn assert_listen_active_watchdog_ignores_packet(packet: rf::RfPacket) -> Result<()> {
     let (mut peers, mut nfcc) = setup();
     enter_listen_active(&mut peers, &mut nfcc).await;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.receive_rf(packet).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.tick().await?;
     assert_eq!(nfcc.state.rf_state, RfState::Discovery);
     assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
@@ -1654,11 +1647,11 @@ async fn test_poll_active_watchdog_ignores_unselected_peer_data() -> Result<()> 
 async fn test_poll_active_watchdog_refreshes_on_selected_peer_data() -> Result<()> {
     let (mut peers, mut nfcc) = setup();
     enter_poll_active(&mut peers, &mut nfcc).await?;
-    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY)?;
+    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY);
 
     nfcc.receive_rf(isodep_data_packet(PEER_ID, NFCC_ID)?).await?;
 
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.tick().await?;
     assert_eq!(nfcc.state.rf_state, ISO_DEP_POLL);
     Ok(())
@@ -1679,11 +1672,11 @@ async fn test_listen_active_watchdog_ignores_passive_field_info() -> Result<()> 
 async fn test_listen_active_watchdog_refreshes_on_selected_peer_data() -> Result<()> {
     let (mut peers, mut nfcc) = setup();
     enter_listen_active(&mut peers, &mut nfcc).await;
-    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY)?;
+    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY);
 
     nfcc.receive_rf(isodep_data_packet(PEER_ID, NFCC_ID)?).await?;
 
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.tick().await?;
     assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
     Ok(())
@@ -1702,7 +1695,7 @@ async fn test_wait_for_select_response_arms_and_expires_watchdog() -> Result<()>
     nfcc.activate_poll_interface(0, nci::RfProtocolType::IsoDep, nci::RfInterfaceType::IsoDep)?;
     assert!(matches!(nfcc.state.rf_state, RfState::WaitForSelectResponse { id: PEER_ID, .. }));
 
-    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY)?;
+    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY);
     nfcc.tick().await?;
 
     assert_eq!(nfcc.state.rf_state, RfState::Discovery);
@@ -1714,10 +1707,10 @@ async fn test_wait_for_select_response_arms_and_expires_watchdog() -> Result<()>
 async fn test_wait_for_select_response_watchdog_ignores_passive_field_info() -> Result<()> {
     let (mut peers, mut nfcc) = setup();
     enter_wait_for_select_response(&mut nfcc).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
 
     nfcc.receive_rf(field_info_packet(OTHER_PEER_ID, rf::FieldStatus::FieldOn)?).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.tick().await?;
 
     assert_eq!(nfcc.state.rf_state, RfState::Discovery);
@@ -1737,7 +1730,7 @@ async fn test_passive_field_info_field_on_expires_to_field_off() -> Result<()> {
         encode(nci::RfFieldInfoNotification { rf_field_status: nci::RfFieldStatus::FieldDetected })
     );
 
-    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY)?;
+    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY);
     nfcc.tick().await?;
 
     assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
@@ -1786,9 +1779,9 @@ async fn test_discovery_repeated_poll_command_refreshes_field_timer() -> Result<
         encode(nci::RfFieldInfoNotification { rf_field_status: nci::RfFieldStatus::FieldDetected })
     );
 
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.receive_rf(poll_command_packet(PEER_ID)?).await?;
-    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW);
     nfcc.tick().await?;
 
     assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);

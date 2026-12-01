@@ -24,7 +24,6 @@ mod rf;
 pub use config::ConfigParameters;
 
 use ::core::time::Duration;
-use anyhow::Result;
 use core::MAX_LOGICAL_CONNECTIONS;
 use futures::StreamExt;
 use log::{debug, info, warn};
@@ -38,6 +37,93 @@ use tokio::time;
 
 use crate::packets::{nci, rf as rf_packets};
 
+/// Error returned by controller state transitions and packet handling.
+#[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Underlying I/O stream error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Failed to decode an NCI or RF packet.
+    #[error(transparent)]
+    Decode(#[from] pdl_runtime::DecodeError),
+    /// Failed to encode an NCI or RF packet.
+    #[error(transparent)]
+    Encode(#[from] pdl_runtime::EncodeError),
+    /// Integer conversion overflow while encoding packet fields.
+    #[error(transparent)]
+    TryFromInt(#[from] std::num::TryFromIntError),
+    /// Outbound NCI packet was shorter than its common header.
+    #[error(transparent)]
+    PacketTooShort(#[from] crate::packets::PacketTooShort),
+    /// Failed to send an RF packet on the controller channel.
+    #[error(transparent)]
+    RfSend(#[from] mpsc::error::SendError<rf_packets::RfPacket>),
+    /// Incoming NCI stream ended.
+    #[error("nci channel closed")]
+    NciChannelClosed,
+    /// Incoming RF channel closed.
+    #[error("rf_rx channel closed")]
+    RfChannelClosed,
+    /// Exit frame TLV payload is empty.
+    #[error("empty exit frame field_value")]
+    EmptyExitFrame,
+    /// NFC-A poll response carried an invalid NFCID1 length.
+    #[error("received NFC-A poll response with invalid NFCID1 length: {0}")]
+    InvalidNfcid1Length(usize),
+    /// Unknown RF discovery slot index referenced by host or peer.
+    #[error("invalid rf_discovery_id {0}")]
+    InvalidRfDiscoveryId(usize),
+    /// Poll response carried an unsupported RF technology.
+    #[error("unsupported technology {0:?} in poll response")]
+    UnsupportedPollTechnology(rf_packets::Technology),
+    /// Passive observer exit frame carried an unsupported RF technology.
+    #[error("unsupported technology {0:?} for passive observer exit frame")]
+    UnsupportedExitFrameTechnology(rf_packets::Technology),
+    /// Requested RF protocol and technology combination is unsupported.
+    #[error("unsupported combination of RF protocol {protocol:?} and technology {technology:?}")]
+    UnsupportedProtocolTechnology {
+        /// Requested RF protocol.
+        protocol: nci::RfProtocolType,
+        /// Peer RF technology.
+        technology: rf_packets::Technology,
+    },
+    /// Active RF data arrived with an unsupported protocol/interface pair.
+    #[error("unsupported combination of RF protocol {protocol:?} and interface {interface:?}")]
+    UnsupportedProtocolInterface {
+        /// Active RF protocol.
+        protocol: rf_packets::Protocol,
+        /// Active RF interface.
+        interface: nci::RfInterfaceType,
+    },
+    /// Incoming RF data packet used an unsupported technology/protocol pair.
+    #[error("unsupported combination of technology and protocol")]
+    UnsupportedDataProtocol,
+    /// Frame RF interface received an unimplemented NFC-A raw command.
+    #[error("unimplemented NFC-A raw frame command: {0:?}")]
+    UnimplementedFrameCommand(Vec<u8>),
+}
+
+impl From<crate::packets::Error> for Error {
+    fn from(err: crate::packets::Error) -> Self {
+        match err {
+            crate::packets::Error::Io(e) => Error::Io(e),
+            crate::packets::Error::Decode(e) => Error::Decode(e),
+            crate::packets::Error::PacketTooShort(e) => Error::PacketTooShort(e),
+        }
+    }
+}
+
+/// Result returned by controller operations.
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+enum ReassembleError {
+    #[error("mismatched NCI continuation segment header: expected {expected:?}, got {got:?}")]
+    MismatchedContinuation { expected: (u8, Option<u8>), got: (u8, Option<u8>) },
+    #[error("NCI packet exceeds maximum reassembled size ({length} > {max})")]
+    OversizedPacket { length: usize, max: usize },
+}
 /// State of an NFCC logical connection with the DH.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -149,14 +235,12 @@ fn reassemble(
     header_bytes: [u8; HEADER_SIZE],
     payload: &[u8],
     header: &nci::PacketHeader,
-) -> Result<Option<Vec<u8>>> {
+) -> std::result::Result<Option<Vec<u8>>, ReassembleError> {
     let key = segment_key(header.mt(), header_bytes);
     if let Some(expected) = segments.expected_key {
         if expected != key {
             segments.clear();
-            anyhow::bail!(
-                "mismatched NCI continuation segment header: expected {expected:?}, got {key:?}"
-            );
+            return Err(ReassembleError::MismatchedContinuation { expected, got: key });
         }
     } else {
         segments.expected_key = Some(key);
@@ -166,9 +250,7 @@ fn reassemble(
     let max_packet_size = usize::from(u16::MAX);
     if next_len > max_packet_size {
         segments.clear();
-        anyhow::bail!(
-            "NCI packet exceeds maximum reassembled size ({next_len} > {max_packet_size})"
-        );
+        return Err(ReassembleError::OversizedPacket { length: next_len, max: max_packet_size });
     }
 
     segments.payload.extend_from_slice(payload);
@@ -286,11 +368,11 @@ impl<'a> Controller<'a> {
         &mut self,
         packet: impl TryInto<nci::ControlPacket, Error = pdl_runtime::EncodeError>,
     ) -> Result<()> {
-        self.nci_writer.write(&packet.try_into()?.encode_to_vec()?).await
+        Ok(self.nci_writer.write(&packet.try_into()?.encode_to_vec()?).await?)
     }
 
     async fn send_data(&mut self, packet: impl Into<nci::DataPacket>) -> Result<()> {
-        self.nci_writer.write(&packet.into().encode_to_vec()?).await
+        Ok(self.nci_writer.write(&packet.into().encode_to_vec()?).await?)
     }
 
     fn send_rf(
@@ -516,15 +598,12 @@ impl<'a> Controller<'a> {
                             warn!("[{}] failed to read NCI packet: {err}", self.id);
                             continue;
                         }
-                        None => return Err(anyhow::anyhow!("nci channel closed")),
+                        None => return Err(Error::NciChannelClosed),
                     };
                     self.receive_nci(&packet).await?;
                 },
                 rf_packet = self.rf_rx.recv() => {
-                    self.receive_rf(
-                        rf_packet.ok_or(anyhow::anyhow!("rf_rx channel closed"))?,
-                    )
-                    .await?;
+                    self.receive_rf(rf_packet.ok_or(Error::RfChannelClosed)?).await?;
                 },
                 output = &mut future => break Ok(output)
             }
@@ -679,9 +758,7 @@ impl<'a> Controller<'a> {
                 rf_technology_and_mode: match response.rf_technology {
                     rf_packets::Technology::NfcA => nci::RfTechnologyAndMode::NfcAPassivePollMode,
                     rf_packets::Technology::NfcB => nci::RfTechnologyAndMode::NfcBPassivePollMode,
-                    technology => {
-                        anyhow::bail!("unsupported technology {technology:?} in poll response")
-                    }
+                    technology => return Err(Error::UnsupportedPollTechnology(technology)),
                 },
                 rf_technology_specific_parameters: response
                     .rf_technology_specific_parameters
