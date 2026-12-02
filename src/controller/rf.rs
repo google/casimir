@@ -435,6 +435,17 @@ impl Controller<'_> {
             }
             self.state.remote_field_status = field_status;
         }
+        if !matches!(
+            self.state.rf_state,
+            RfState::PollActive { .. }
+                | RfState::ListenActive { .. }
+                | RfState::WaitForSelectResponse { .. }
+        ) {
+            self.state.last_rf_received_time = match field_status {
+                rf::FieldStatus::FieldOn => Some(Instant::now()),
+                rf::FieldStatus::FieldOff => None,
+            };
+        }
         Ok(())
     }
 
@@ -849,8 +860,6 @@ impl Controller<'_> {
             IsoDepT4ATSelectResponse, NfcAPollResponse, PollCommand,
         };
 
-        self.state.last_rf_received_time = Some(Instant::now());
-
         let child = match packet.specialize() {
             Ok(c) => c,
             Err(err) => {
@@ -949,6 +958,7 @@ impl Controller<'_> {
             rf_protocol: rf_protocol.into(),
             rf_technology,
         };
+        self.state.last_rf_received_time = Some(Instant::now());
         Ok(())
     }
 }
