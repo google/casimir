@@ -538,6 +538,7 @@ impl<'a> Controller<'a> {
         if let Some(last_rx) = self.state.last_rf_received_time
             && last_rx.elapsed() > Duration::from_millis(5000)
         {
+            self.state.last_rf_received_time = None;
             if self.state.remote_field_status == rf_packets::FieldStatus::FieldOn {
                 self.field_info(rf_packets::FieldStatus::FieldOff, 0).await?;
             }
@@ -546,7 +547,6 @@ impl<'a> Controller<'a> {
                 | RfState::ListenActive { .. }
                 | RfState::WaitForSelectResponse { .. } => {
                     self.state.rf_state = RfState::Discovery;
-                    self.state.last_rf_received_time = None;
                     self.state.clear_data_segments(nci::ConnId::StaticRf);
                     self.send_control(nci::RfDeactivateNotification {
                         deactivation_type: nci::DeactivationType::Discovery,

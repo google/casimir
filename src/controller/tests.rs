@@ -1473,3 +1473,324 @@ fn test_resolve_aid_route_blocks_when_unsupported_power_mode_blocked() {
     ];
     assert_eq!(state.resolve_aid_route(&NDEF_AID), None);
 }
+
+const OTHER_PEER_ID: u16 = 3;
+const DEFAULT_POWER_LEVEL: u8 = 255;
+const RF_FIELD_INFO_ENABLED: u8 = 1;
+const PARTIAL_INACTIVITY_WINDOW: Duration = Duration::from_millis(3_000);
+const EXPIRED_INACTIVITY: Duration = Duration::from_millis(6_000);
+const WUPA_SHORT_FRAME: [u8; 1] = [0x52];
+const TEST_NFCID1: [u8; 4] = [0x08, 0x01, 0x02, 0x03];
+const ISODEP_INT_PROTOCOL: u8 = 0x01;
+const DEFAULT_BIT_FRAME_SDD: u8 = 0x08;
+const RATS_RESPONSE_BYTES: [u8; 5] = [0x05, 0x78, 0x80, 0x71, 0x02];
+const SAMPLE_APDU: [u8; 2] = [0x90, 0x00];
+
+fn shift_inactivity_timer(controller: &mut Controller<'_>, elapsed: Duration) -> Result<()> {
+    let last_rx = controller
+        .state
+        .last_rf_received_time
+        .ok_or_else(|| anyhow::anyhow!("inactivity timer is not armed"))?;
+    controller.state.last_rf_received_time = Some(
+        last_rx
+            .checked_sub(elapsed)
+            .ok_or_else(|| anyhow::anyhow!("elapsed exceeds current time"))?,
+    );
+    Ok(())
+}
+
+async fn read_nci_packet(peers: &mut Peers) -> Vec<u8> {
+    time::timeout(TIMEOUT, peers.read_nci()).await.expect("timed out waiting for NCI packet")
+}
+
+fn rf_link_loss_ntf() -> Vec<u8> {
+    encode(nci::RfDeactivateNotification {
+        deactivation_type: nci::DeactivationType::Discovery,
+        deactivation_reason: nci::DeactivationReason::RfLinkLoss,
+    })
+}
+
+fn poll_command_packet(sender: u16) -> Result<rf::RfPacket> {
+    Ok(rf::PollCommand {
+        sender,
+        receiver: u16::MAX,
+        technology: rf::Technology::NfcA,
+        protocol: rf::Protocol::Undetermined,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: DEFAULT_POWER_LEVEL,
+        format: rf::PollingFrameFormat::Short,
+        payload: WUPA_SHORT_FRAME.to_vec(),
+    }
+    .try_into()?)
+}
+
+fn field_info_packet(sender: u16, field_status: rf::FieldStatus) -> Result<rf::RfPacket> {
+    Ok(rf::FieldInfo {
+        field_status,
+        sender,
+        receiver: u16::MAX,
+        technology: rf::Technology::Raw,
+        protocol: rf::Protocol::Undetermined,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: DEFAULT_POWER_LEVEL,
+    }
+    .try_into()?)
+}
+
+fn isodep_data_packet(sender: u16, receiver: u16) -> Result<rf::RfPacket> {
+    Ok(rf::Data {
+        sender,
+        receiver,
+        technology: rf::Technology::NfcA,
+        protocol: rf::Protocol::IsoDep,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: DEFAULT_POWER_LEVEL,
+        data: SAMPLE_APDU.to_vec(),
+    }
+    .try_into()?)
+}
+
+fn nfca_poll_response_packet(sender: u16) -> Result<rf::RfPacket> {
+    Ok(rf::NfcAPollResponse {
+        sender,
+        receiver: NFCC_ID,
+        protocol: rf::Protocol::IsoDep,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: DEFAULT_POWER_LEVEL,
+        nfcid1: TEST_NFCID1.to_vec(),
+        int_protocol: ISODEP_INT_PROTOCOL,
+        bit_frame_sdd: DEFAULT_BIT_FRAME_SDD,
+    }
+    .try_into()?)
+}
+
+async fn enter_wait_for_select_response(nfcc: &mut Controller<'_>) -> Result<()> {
+    nfcc.state.rf_state = RfState::Discovery;
+    nfcc.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+        discovery_frequency: 1,
+    }];
+    nfcc.receive_rf(nfca_poll_response_packet(PEER_ID)?).await?;
+    nfcc.activate_poll_interface(0, nci::RfProtocolType::IsoDep, nci::RfInterfaceType::IsoDep)?;
+    assert!(matches!(nfcc.state.rf_state, RfState::WaitForSelectResponse { id: PEER_ID, .. }));
+    Ok(())
+}
+
+async fn enter_poll_active(peers: &mut Peers, nfcc: &mut Controller<'_>) -> Result<()> {
+    enter_wait_for_select_response(nfcc).await?;
+    let select_resp: rf::RfPacket = rf::IsoDepT4ATSelectResponse {
+        sender: PEER_ID,
+        receiver: NFCC_ID,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: DEFAULT_POWER_LEVEL,
+        rats_response: RATS_RESPONSE_BYTES.to_vec(),
+    }
+    .try_into()?;
+    nfcc.receive_rf(select_resp).await?;
+    let activated = read_nci_packet(peers).await;
+    assert_eq!(activated[..2], [0x61, 0x05], "expected RF_INTF_ACTIVATED_NTF");
+    assert_eq!(nfcc.state.rf_state, ISO_DEP_POLL);
+    Ok(())
+}
+
+async fn enter_listen_active(peers: &mut Peers, nfcc: &mut Controller<'_>) {
+    nfcc.state.rf_state = RfState::Discovery;
+    nfcc.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+    run(nfcc, peers.activate_listen()).await;
+    assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
+}
+
+async fn assert_poll_active_watchdog_ignores_packet(packet: rf::RfPacket) -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    enter_poll_active(&mut peers, &mut nfcc).await?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.receive_rf(packet).await?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.tick().await?;
+    assert_eq!(nfcc.state.rf_state, RfState::Discovery);
+    assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
+    Ok(())
+}
+
+async fn assert_listen_active_watchdog_ignores_packet(packet: rf::RfPacket) -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    enter_listen_active(&mut peers, &mut nfcc).await;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.receive_rf(packet).await?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.tick().await?;
+    assert_eq!(nfcc.state.rf_state, RfState::Discovery);
+    assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_poll_active_watchdog_ignores_background_poll_commands() -> Result<()> {
+    assert_poll_active_watchdog_ignores_packet(poll_command_packet(PEER_ID)?).await
+}
+
+#[tokio::test]
+async fn test_poll_active_watchdog_ignores_passive_field_info() -> Result<()> {
+    let packet = field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?;
+    assert_poll_active_watchdog_ignores_packet(packet).await
+}
+
+#[tokio::test]
+async fn test_poll_active_watchdog_ignores_passive_field_off() -> Result<()> {
+    let packet = field_info_packet(PEER_ID, rf::FieldStatus::FieldOff)?;
+    assert_poll_active_watchdog_ignores_packet(packet).await
+}
+
+#[tokio::test]
+async fn test_poll_active_watchdog_ignores_unselected_peer_data() -> Result<()> {
+    let packet = isodep_data_packet(OTHER_PEER_ID, NFCC_ID)?;
+    assert_poll_active_watchdog_ignores_packet(packet).await
+}
+
+#[tokio::test]
+async fn test_poll_active_watchdog_refreshes_on_selected_peer_data() -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    enter_poll_active(&mut peers, &mut nfcc).await?;
+    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY)?;
+
+    nfcc.receive_rf(isodep_data_packet(PEER_ID, NFCC_ID)?).await?;
+
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.tick().await?;
+    assert_eq!(nfcc.state.rf_state, ISO_DEP_POLL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_listen_active_watchdog_ignores_background_poll_commands() -> Result<()> {
+    assert_listen_active_watchdog_ignores_packet(poll_command_packet(PEER_ID)?).await
+}
+
+#[tokio::test]
+async fn test_listen_active_watchdog_ignores_passive_field_info() -> Result<()> {
+    let packet = field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?;
+    assert_listen_active_watchdog_ignores_packet(packet).await
+}
+
+#[tokio::test]
+async fn test_listen_active_watchdog_refreshes_on_selected_peer_data() -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    enter_listen_active(&mut peers, &mut nfcc).await;
+    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY)?;
+
+    nfcc.receive_rf(isodep_data_packet(PEER_ID, NFCC_ID)?).await?;
+
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.tick().await?;
+    assert_eq!(nfcc.state.rf_state, ISO_DEP_LISTEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_wait_for_select_response_arms_and_expires_watchdog() -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.rf_state = RfState::Discovery;
+    nfcc.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+        discovery_frequency: 1,
+    }];
+    nfcc.receive_rf(nfca_poll_response_packet(PEER_ID)?).await?;
+    assert!(nfcc.state.last_rf_received_time.is_none());
+    nfcc.activate_poll_interface(0, nci::RfProtocolType::IsoDep, nci::RfInterfaceType::IsoDep)?;
+    assert!(matches!(nfcc.state.rf_state, RfState::WaitForSelectResponse { id: PEER_ID, .. }));
+
+    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY)?;
+    nfcc.tick().await?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::Discovery);
+    assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_wait_for_select_response_watchdog_ignores_passive_field_info() -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    enter_wait_for_select_response(&mut nfcc).await?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+
+    nfcc.receive_rf(field_info_packet(OTHER_PEER_ID, rf::FieldStatus::FieldOn)?).await?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.tick().await?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::Discovery);
+    assert_eq!(read_nci_packet(&mut peers).await, rf_link_loss_ntf());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_passive_field_info_field_on_expires_to_field_off() -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.config_parameters.rf_field_info = RF_FIELD_INFO_ENABLED;
+
+    nfcc.receive_rf(field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?).await?;
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
+    assert_eq!(
+        read_nci_packet(&mut peers).await,
+        encode(nci::RfFieldInfoNotification { rf_field_status: nci::RfFieldStatus::FieldDetected })
+    );
+
+    shift_inactivity_timer(&mut nfcc, EXPIRED_INACTIVITY)?;
+    nfcc.tick().await?;
+
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
+    assert_eq!(
+        read_nci_packet(&mut peers).await,
+        encode(nci::RfFieldInfoNotification {
+            rf_field_status: nci::RfFieldStatus::NoFieldDetected,
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_passive_field_info_field_off_disarms_timeout() -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.config_parameters.rf_field_info = RF_FIELD_INFO_ENABLED;
+
+    nfcc.receive_rf(field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?).await?;
+    assert_eq!(
+        read_nci_packet(&mut peers).await,
+        encode(nci::RfFieldInfoNotification { rf_field_status: nci::RfFieldStatus::FieldDetected })
+    );
+
+    nfcc.receive_rf(field_info_packet(PEER_ID, rf::FieldStatus::FieldOff)?).await?;
+
+    assert_eq!(
+        read_nci_packet(&mut peers).await,
+        encode(nci::RfFieldInfoNotification {
+            rf_field_status: nci::RfFieldStatus::NoFieldDetected,
+        })
+    );
+    assert!(nfcc.state.last_rf_received_time.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_discovery_repeated_poll_command_refreshes_field_timer() -> Result<()> {
+    let (mut peers, mut nfcc) = setup();
+    nfcc.state.config_parameters.rf_field_info = RF_FIELD_INFO_ENABLED;
+    nfcc.state.rf_state = RfState::Discovery;
+
+    nfcc.receive_rf(poll_command_packet(PEER_ID)?).await?;
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
+    assert_eq!(
+        read_nci_packet(&mut peers).await,
+        encode(nci::RfFieldInfoNotification { rf_field_status: nci::RfFieldStatus::FieldDetected })
+    );
+
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.receive_rf(poll_command_packet(PEER_ID)?).await?;
+    shift_inactivity_timer(&mut nfcc, PARTIAL_INACTIVITY_WINDOW)?;
+    nfcc.tick().await?;
+
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
+    Ok(())
+}
