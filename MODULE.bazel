@@ -12,7 +12,6 @@ bazel_dep(name = "goldfish_crates", version = "0.0.1")
 lrc = use_extension("@goldfish_crates//:local_rust_crates.bzl", "lrc")
 use_repo(
     lrc,
-    "anyhow",
     "argh",
     "bytes",
     "command-fds",
@@ -21,5 +20,6 @@ use_repo(
     "log",
     "pdl-compiler",
     "pdl-runtime",
+    "thiserror",
     "tokio",
 )

@@ -24,7 +24,6 @@
     )
 )]
 
-use anyhow::Result;
 use argh::FromArgs;
 use log::{error, info, warn};
 use parking_lot::Mutex;
@@ -32,10 +31,26 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
+use std::process::ExitCode;
 use std::task::Poll;
+use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::select;
 use tokio::sync::mpsc;
+
+#[derive(Error, Debug)]
+enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Grpc(#[from] grpcio::Error),
+    #[error(transparent)]
+    RfSend(#[from] mpsc::error::SendError<rf::RfPacket>),
+    #[error("rf_rx channel closed")]
+    RfChannelClosed,
+    #[error("max number of connections reached")]
+    MaxConnectionsReached,
+}
 
 mod proto;
 
@@ -82,7 +97,7 @@ impl Scene {
         }
     }
 
-    fn add_device(&mut self, builder: impl FnOnce(Id) -> CasimirDevice) -> Result<Id> {
+    fn add_device(&mut self, builder: impl FnOnce(Id) -> CasimirDevice) -> Result<Id, Error> {
         for slot in &mut self.devices {
             if slot.is_none() {
                 let id = self.next_id;
@@ -92,7 +107,7 @@ impl Scene {
                 return Ok(id);
             }
         }
-        Err(anyhow::anyhow!("max number of connections reached"))
+        Err(Error::MaxConnectionsReached)
     }
 
     fn disconnect(&mut self, n: usize) {
@@ -121,7 +136,7 @@ impl Scene {
         }
     }
 
-    fn send(&self, packet: &rf::RfPacket) -> Result<()> {
+    fn send(&self, packet: &rf::RfPacket) -> Result<(), mpsc::error::SendError<rf::RfPacket>> {
         let context = self.context.lock();
         for device in self.devices.iter().flatten() {
             if packet.sender() != device.id
@@ -251,7 +266,7 @@ struct Opt {
     grpc: u16,
 }
 
-async fn run() -> Result<()> {
+async fn run() -> Result<(), Error> {
     env_logger::init_from_env(
         env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "debug"),
     );
@@ -313,7 +328,7 @@ async fn run() -> Result<()> {
             },
             () = &mut scene => (),
             result = rf_rx.recv() => {
-                let packet = result.ok_or(anyhow::anyhow!("rf_rx channel closed"))?;
+                let packet = result.ok_or(Error::RfChannelClosed)?;
                 scene.send(&packet)?;
             }
         }
@@ -321,6 +336,15 @@ async fn run() -> Result<()> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    run().await
+async fn main() -> ExitCode {
+    if let Err(err) = run().await {
+        eprintln!("Error: {err}");
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            eprintln!("Caused by: {cause}");
+            source = cause.source();
+        }
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

@@ -13,11 +13,10 @@
 // limitations under the License.
 
 use crate::packets::nci;
-use anyhow::Result;
 use log::{info, warn};
 use std::convert::TryFrom;
 
-use super::{ConfigParameters, Controller, LogicalConnection, RfState};
+use super::{ConfigParameters, Controller, LogicalConnection, Result, RfState};
 
 const NCI_VERSION: nci::NciVersion = nci::NciVersion::Version20;
 const MANUFACTURER_ID: u8 = 0x02;

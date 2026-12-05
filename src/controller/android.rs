@@ -13,12 +13,11 @@
 // limitations under the License.
 
 use crate::packets::{nci, rf};
-use anyhow::Result;
 use core::time::Duration;
 use log::info;
 use std::convert::TryFrom;
 
-use super::{Controller, RfExitFrame, RfState, State};
+use super::{Controller, Error, Result, RfExitFrame, RfState, State};
 
 const NUMBER_OF_SUPPORTED_EXIT_FRAMES: u8 = 5;
 const EXIT_FRAME_QUALIFIER_TECHNOLOGY_MASK: u8 = 0b0000_0011;
@@ -119,7 +118,7 @@ impl Controller<'_> {
                 .iter()
                 .map(|frame| {
                     let Some((&power_states, rest)) = frame.field_value.split_first() else {
-                        anyhow::bail!("empty exit frame field_value");
+                        return Err(Error::EmptyExitFrame);
                     };
                     let (data_slice, mask_slice) = rest.split_at(rest.len() / 2);
 

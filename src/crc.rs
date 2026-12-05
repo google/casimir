@@ -19,13 +19,16 @@
 use crate::rf;
 
 /// Error describing why CRC verification failed
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CrcVerificationError {
     /// Invalid input length (<= 2 bytes) for CRC check
+    #[error("invalid input length for CRC verification")]
     InvalidInputLength,
     /// Type F & V are not covered here yet (TODO)
+    #[error("unsupported RF technology for CRC verification")]
     UnsupportedTechnology,
     /// CRC Verification failed (CRC invalid or missing)
+    #[error("CRC verification failed")]
     VerificationFailed,
 }
 

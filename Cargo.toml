@@ -23,7 +23,6 @@ grpc = ["dep:grpcio", "dep:parking_lot", "dep:protobuf", "dep:protoc-grpcio"]
 serde = []
 
 [dependencies]
-anyhow = "1.0.71"
 argh = "0.1.10"
 bytes = "1.4.0"
 log = "0.4.17"

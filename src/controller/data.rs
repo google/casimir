@@ -13,12 +13,11 @@
 // limitations under the License.
 
 use crate::packets::{nci, rf};
-use anyhow::Result;
 use log::{info, warn};
 use std::time::Instant;
 
 use super::rf::DH_ROUTE;
-use super::{Controller, RfState};
+use super::{Controller, Error, Result, RfState};
 
 /// Returns the AID selected by a SELECT by DF name command APDU.
 fn select_aid(apdu: &[u8]) -> Option<&[u8]> {
@@ -96,10 +95,9 @@ impl Controller<'_> {
                     // TODO(henrichataing) forward a deactivation request to
                     // the peer and deactivate the local interface.
                     [0x50, 0x00] => warn!("[{}] unimplemented frame SLP_REQ command", self.id),
-                    _ => anyhow::bail!(
-                        "unimplemented NFC-A raw frame command: {:?}",
-                        packet.payload()
-                    ),
+                    _ => {
+                        return Err(Error::UnimplementedFrameCommand(packet.payload().to_vec()));
+                    }
                 }
                 // Resplenish the credit count for the RF Connection.
                 self.send_control(nci::CoreConnCreditsNotification {
@@ -112,9 +110,10 @@ impl Controller<'_> {
             }
             RfState::PollActive { rf_protocol, rf_interface, .. }
             | RfState::ListenActive { rf_protocol, rf_interface, .. } => {
-                anyhow::bail!(
-                    "unsupported combination of RF protocol {rf_protocol:?} and interface {rf_interface:?}"
-                )
+                Err(Error::UnsupportedProtocolInterface {
+                    protocol: rf_protocol,
+                    interface: rf_interface,
+                })
             }
             _ => {
                 warn!(
@@ -227,7 +226,7 @@ impl Controller<'_> {
                 Ok(())
             }
             (RfState::PollActive { .. } | RfState::ListenActive { .. }, _) => {
-                anyhow::bail!("unsupported combination of technology and protocol")
+                Err(Error::UnsupportedDataProtocol)
             }
             (_, _) => {
                 warn!("[{}] ignored RF data packet received in inactive state", self.id);

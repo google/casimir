@@ -44,11 +44,11 @@ rust_library(
         "OUT_DIR": "..",
     },
     deps = [
-        "@anyhow",
         "@bytes",
         "@futures",
         "@log",
         "@pdl-runtime",
+        "@thiserror",
         "@tokio",
     ],
 )
@@ -59,11 +59,11 @@ rust_binary(
     edition = "2024",
     deps = [
         ":casimir_lib",
-        "@anyhow",
         "@argh",
         "@command-fds",
         "@env_logger",
         "@log",
+        "@thiserror",
         "@tokio",
     ],
 )
