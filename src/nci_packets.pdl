@@ -599,9 +599,8 @@ packet NfcAPollModeTechnologySpecificParameters {
   _fixed_ = 0 : 8,
 }
 
-/// [NCI] Table 69: Specific Parameters for NFC-A Listen Mode
-packet NfcAListenModeTechnologySpecificParameters {
-}
+// [NCI] Table 69: Specific Parameters for NFC-A Listen Mode
+// The parameters are empty, no packet is declared.
 
 /// [NCI] Table 70: Specific Parameters for NFC-B Poll Mode
 packet NfcBPollModeTechnologySpecificParameters {
