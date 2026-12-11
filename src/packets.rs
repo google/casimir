@@ -159,9 +159,31 @@ pub mod nci {
         }
     }
 
-    /// A mutable reference to the stream returned by `into_stream`.
-    pub type StreamRefMut<'a> =
-        Pin<&'a mut (dyn Stream<Item = Result<Vec<u8>, super::Error>> + Send)>;
+    /// Segment a complete NCI Control or Data packet into frames whose payload
+    /// is at most 255 bytes with updated Packet Boundary Flags.
+    pub fn segment(packet: &[u8]) -> Result<Vec<Vec<u8>>, super::PacketTooShort> {
+        let Some((&[mt_gid, byte1, _], mut packet)) = packet.split_first_chunk::<3>() else {
+            return Err(super::PacketTooShort);
+        };
+
+        let mut segments = Vec::new();
+        loop {
+            let chunk_length = u8::try_from(packet.len()).unwrap_or(u8::MAX);
+            let pbf = if usize::from(chunk_length) < packet.len() {
+                PacketBoundaryFlag::Incomplete
+            } else {
+                PacketBoundaryFlag::CompleteOrFinal
+            };
+            let header_bytes = [(mt_gid & !PBF_MASK) | ((pbf as u8) << 4), byte1, chunk_length];
+            let (chunk, rest) = packet.split_at(usize::from(chunk_length));
+            segments.push([header_bytes.as_slice(), chunk].concat());
+            packet = rest;
+
+            if packet.is_empty() {
+                return Ok(segments);
+            }
+        }
+    }
 
     impl Writer {
         /// Create an NCI writer from an NCI transport.
@@ -174,31 +196,10 @@ pub mod nci {
         pub async fn write(&mut self, packet: &[u8]) -> Result<(), super::Error> {
             use tokio::io::AsyncWriteExt;
 
-            let Some((&[mt_gid, byte1, _], mut packet)) = packet.split_first_chunk::<3>() else {
-                return Err(super::PacketTooShort.into());
-            };
-
-            loop {
-                // Update header with framing information.
-                let chunk_length = u8::try_from(packet.len()).unwrap_or(u8::MAX);
-                let pbf = if usize::from(chunk_length) < packet.len() {
-                    PacketBoundaryFlag::Incomplete
-                } else {
-                    PacketBoundaryFlag::CompleteOrFinal
-                };
-                let header_bytes = [(mt_gid & !PBF_MASK) | ((pbf as u8) << 4), byte1, chunk_length];
-
-                let (chunk, rest) = packet.split_at(usize::from(chunk_length));
-
-                // Write the header and payload segment bytes.
-                self.socket.write_all(&header_bytes).await?;
-                self.socket.write_all(chunk).await?;
-                packet = rest;
-
-                if packet.is_empty() {
-                    return Ok(());
-                }
+            for segment in segment(packet)? {
+                self.socket.write_all(&segment).await?;
             }
+            Ok(())
         }
     }
 }
