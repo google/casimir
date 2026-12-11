@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::config::{
-    LA_BIT_FRAME_SDD, LA_PLATFORM_CONFIG, LA_SEL_INFO, LLCP_VERSION, PA_DEVICES_LIMIT,
-    TOTAL_DURATION,
-};
+use super::config::ConfigError;
 use super::rf::DH_ROUTE;
 use super::*;
 use crate::packets::rf;
@@ -216,7 +213,10 @@ fn test_state_nfcid1_generation() {
     assert_eq!(nfcid1[0], 0x08);
 
     // Static custom NFCID1
-    state.config_parameters.la_nfcid1 = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+    state
+        .config_parameters
+        .set(nci::ConfigParameterId::LaNfcid1, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
+        .unwrap();
     let custom_nfcid1 = state.nfcid1();
     assert_eq!(custom_nfcid1, vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
 }
@@ -224,14 +224,14 @@ fn test_state_nfcid1_generation() {
 #[test]
 fn test_config_parameters_defaults() {
     let params = ConfigParameters::default();
-    assert_eq!(params.total_duration, TOTAL_DURATION);
-    assert_eq!(params.power_state, 0x02);
-    assert_eq!(params.pa_bail_out, 0x00);
-    assert_eq!(params.pa_devices_limit, PA_DEVICES_LIMIT);
-    assert_eq!(params.la_sel_info, LA_SEL_INFO);
-    assert_eq!(params.la_bit_frame_sdd, LA_BIT_FRAME_SDD);
-    assert_eq!(params.la_platform_config, LA_PLATFORM_CONFIG);
-    assert_eq!(params.llcp_version, LLCP_VERSION);
+    assert_eq!(params.get(nci::ConfigParameterId::TotalDuration).unwrap(), 1000u16.to_le_bytes());
+    assert_eq!(params.get(nci::ConfigParameterId::PowerState).unwrap(), vec![0x02]);
+    assert_eq!(params.get(nci::ConfigParameterId::PaBailOut).unwrap(), vec![0x00]);
+    assert_eq!(params.get(nci::ConfigParameterId::PaDevicesLimit).unwrap(), vec![0xff]);
+    assert_eq!(params.la_sel_info(), 0x60);
+    assert_eq!(params.la_bit_frame_sdd(), 0x10);
+    assert_eq!(params.get(nci::ConfigParameterId::LaPlatformConfig).unwrap(), vec![0x0c]);
+    assert_eq!(params.get(nci::ConfigParameterId::LlcpVersion).unwrap(), vec![0x00]);
 }
 
 #[test]
@@ -277,6 +277,61 @@ fn test_config_parameters_get_set_roundtrip() {
     // Test LlcpVersion
     assert!(params.set(nci::ConfigParameterId::LlcpVersion, &[0x11]).is_ok());
     assert_eq!(params.get(nci::ConfigParameterId::LlcpVersion).unwrap(), vec![0x11]);
+}
+
+#[test]
+fn test_config_parameters_set_rejects_invalid_updates() {
+    let mut params = ConfigParameters::default();
+    let rfu = nci::ConfigParameterId::try_from(0xfe).unwrap();
+    let cases = [
+        (
+            nci::ConfigParameterId::Prop0,
+            &[0x01][..],
+            ConfigError::UnknownParameter(nci::ConfigParameterId::Prop0),
+        ),
+        (rfu, &[0x01][..], ConfigError::UnknownParameter(rfu)),
+        (
+            nci::ConfigParameterId::LfT3tMax,
+            &[0x01][..],
+            ConfigError::ReadOnlyParameter(nci::ConfigParameterId::LfT3tMax),
+        ),
+        (
+            nci::ConfigParameterId::TotalDuration,
+            &[0x01][..],
+            ConfigError::InvalidLength {
+                id: nci::ConfigParameterId::TotalDuration,
+                expected: 2,
+                actual: 1,
+            },
+        ),
+        (
+            nci::ConfigParameterId::LfT3tIdentifiers1,
+            &[0xaa; 17][..],
+            ConfigError::InvalidLength {
+                id: nci::ConfigParameterId::LfT3tIdentifiers1,
+                expected: 18,
+                actual: 17,
+            },
+        ),
+    ];
+
+    for (id, value, expected_err) in cases {
+        assert_eq!(params.set(id, value), Err(expected_err));
+    }
+    assert_eq!(params.get(nci::ConfigParameterId::TotalDuration).unwrap(), 1000u16.to_le_bytes());
+    assert_eq!(params.get(nci::ConfigParameterId::LfT3tMax).unwrap(), vec![16]);
+}
+
+#[test]
+fn test_config_parameters_variable_length_updates() {
+    let mut params = ConfigParameters::default();
+    params
+        .set(nci::ConfigParameterId::LaNfcid1, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
+        .unwrap();
+    params.set(nci::ConfigParameterId::LiAHistBy, &[0xde, 0xad, 0xbe]).unwrap();
+
+    assert_eq!(params.la_nfcid1(), &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
+    assert_eq!(params.li_a_hist_by(), &[0xde, 0xad, 0xbe]);
 }
 
 #[test]
@@ -422,7 +477,10 @@ async fn test_controller_core_commands() {
         ],
     };
     assert!(controller.core_set_config(set_config).await.is_ok());
-    assert_eq!(controller.state.config_parameters.total_duration, 400);
+    assert_eq!(
+        controller.state.config_parameters.get(nci::ConfigParameterId::TotalDuration).unwrap(),
+        400u16.to_le_bytes()
+    );
 
     // 4. Core Get Config
     let get_config = nci::CoreGetConfigCommand {
@@ -1721,7 +1779,10 @@ async fn test_wait_for_select_response_watchdog_ignores_passive_field_info() -> 
 #[tokio::test]
 async fn test_passive_field_info_field_on_expires_to_field_off() -> Result<()> {
     let (mut peers, mut nfcc) = setup();
-    nfcc.state.config_parameters.rf_field_info = RF_FIELD_INFO_ENABLED;
+    nfcc.state
+        .config_parameters
+        .set(nci::ConfigParameterId::RfFieldInfo, &[RF_FIELD_INFO_ENABLED])
+        .unwrap();
 
     nfcc.receive_rf(field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?).await?;
     assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
@@ -1746,7 +1807,10 @@ async fn test_passive_field_info_field_on_expires_to_field_off() -> Result<()> {
 #[tokio::test]
 async fn test_passive_field_info_field_off_disarms_timeout() -> Result<()> {
     let (mut peers, mut nfcc) = setup();
-    nfcc.state.config_parameters.rf_field_info = RF_FIELD_INFO_ENABLED;
+    nfcc.state
+        .config_parameters
+        .set(nci::ConfigParameterId::RfFieldInfo, &[RF_FIELD_INFO_ENABLED])
+        .unwrap();
 
     nfcc.receive_rf(field_info_packet(PEER_ID, rf::FieldStatus::FieldOn)?).await?;
     assert_eq!(
@@ -1769,7 +1833,10 @@ async fn test_passive_field_info_field_off_disarms_timeout() -> Result<()> {
 #[tokio::test]
 async fn test_discovery_repeated_poll_command_refreshes_field_timer() -> Result<()> {
     let (mut peers, mut nfcc) = setup();
-    nfcc.state.config_parameters.rf_field_info = RF_FIELD_INFO_ENABLED;
+    nfcc.state
+        .config_parameters
+        .set(nci::ConfigParameterId::RfFieldInfo, &[RF_FIELD_INFO_ENABLED])
+        .unwrap();
     nfcc.state.rf_state = RfState::Discovery;
 
     nfcc.receive_rf(poll_command_packet(PEER_ID)?).await?;

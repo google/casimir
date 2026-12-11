@@ -108,12 +108,11 @@ impl State {
     /// Craft the NFCID1 used by this instance in NFC-A poll responses.
     /// Returns a dynamically generated NFCID1 (4 byte long and starts with 08h).
     pub(super) fn nfcid1(&self) -> Vec<u8> {
-        if self.config_parameters.la_nfcid1.len() == 4
-            && self.config_parameters.la_nfcid1.first() == Some(&0x08)
-        {
+        let la_nfcid1 = self.config_parameters.la_nfcid1();
+        if la_nfcid1.len() == 4 && la_nfcid1.first() == Some(&0x08) {
             vec![0x08, 186, 7, 99] // TODO(hchataing) pseudo random
         } else {
-            self.config_parameters.la_nfcid1.clone()
+            la_nfcid1.to_vec()
         }
     }
 
@@ -411,7 +410,7 @@ impl Controller<'_> {
         power_level: u8,
     ) -> Result<()> {
         if self.state.remote_field_status != field_status {
-            if self.state.config_parameters.rf_field_info != 0 {
+            if self.state.config_parameters.rf_field_info() != 0 {
                 self.send_control(nci::RfFieldInfoNotification {
                     rf_field_status: match field_status {
                         rf::FieldStatus::FieldOn => nci::RfFieldStatus::FieldDetected,
@@ -610,8 +609,8 @@ impl Controller<'_> {
                 bitrate: rf::BitRate::BitRate106KbitS,
                 power_level: 255,
                 nfcid1: self.state.nfcid1(),
-                int_protocol: self.state.config_parameters.la_sel_info >> 5,
-                bit_frame_sdd: self.state.config_parameters.la_bit_frame_sdd,
+                int_protocol: self.state.config_parameters.la_sel_info() >> 5,
+                bit_frame_sdd: self.state.config_parameters.la_bit_frame_sdd(),
             })?;
         }
 
@@ -693,10 +692,10 @@ impl Controller<'_> {
             &[
                 0x78, // TC(1), TB(1), TA(1) transmitted, FSCI=8
                 0x80, // TA(1)
-                self.state.config_parameters.li_a_rats_tb1,
-                self.state.config_parameters.li_a_rats_tc1,
+                self.state.config_parameters.li_a_rats_tb1(),
+                self.state.config_parameters.li_a_rats_tc1(),
             ],
-            self.state.config_parameters.li_a_hist_by.as_slice(),
+            self.state.config_parameters.li_a_hist_by(),
         ]
         .concat();
 
