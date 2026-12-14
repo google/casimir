@@ -1,9 +1,23 @@
 [package]
-name = "casimir"
+name = "casimir-nfc"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+description = "Casimir is a virtual NFC Controller implementing the NFC Forum NCI specification."
+repository = "https://github.com/google/casimir"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["nfc", "nci", "virtual", "emulator", "controller"]
+categories = ["emulators", "virtualization"]
 default-run = "casimir"
+exclude = [
+    ".cargo/*",
+    ".github/*",
+    "BUILD",
+    "MODULE.bazel",
+    "scripts/*",
+    "toolchain.cmake",
+]
 
 [lib]
 name = "casimir"
