@@ -24,19 +24,23 @@
     )
 )]
 
+mod proto;
+mod transport;
+
+use ::casimir::{Casimir, Id, RfFilter, packets::rf};
 use argh::FromArgs;
-use log::{error, info, warn};
+use log::{error, info};
 use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::pin::Pin;
-use std::process::ExitCode;
-use std::task::Poll;
+use proto::{casimir, casimir_grpc};
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddrV4},
+    process::ExitCode,
+    sync::Arc,
+};
 use thiserror::Error;
-use tokio::net::TcpListener;
-use tokio::select;
-use tokio::sync::mpsc;
+use tokio::{net::TcpListener, select};
+use transport::Transport;
 
 #[derive(Error, Debug)]
 enum Error {
@@ -44,21 +48,7 @@ enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Grpc(#[from] grpcio::Error),
-    #[error(transparent)]
-    RfSend(#[from] mpsc::error::SendError<rf::RfPacket>),
-    #[error("rf_rx channel closed")]
-    RfChannelClosed,
-    #[error("max number of connections reached")]
-    MaxConnectionsReached,
 }
-
-mod proto;
-
-use ::casimir::Device as CasimirDevice;
-use ::casimir::Id;
-use ::casimir::MAX_DEVICES;
-use ::casimir::packets::rf;
-use proto::{casimir, casimir_grpc};
 
 /// Identify the device type.
 pub enum DeviceType {
@@ -73,116 +63,23 @@ pub struct DeviceInformation {
     r#type: DeviceType,
 }
 
-struct Scene {
-    next_id: u16,
-    waker: Option<std::task::Waker>,
-    devices: [Option<CasimirDevice>; MAX_DEVICES],
-    context: std::sync::Arc<Mutex<HashMap<Id, DeviceInformation>>>,
+struct PositionFilter {
+    context: Arc<Mutex<HashMap<Id, DeviceInformation>>>,
 }
 
-impl Scene {
-    fn new() -> Scene {
-        const NONE: Option<CasimirDevice> = None;
-        Scene {
-            next_id: 0,
-            waker: None,
-            devices: [NONE; MAX_DEVICES],
-            context: std::sync::Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    fn wake(&mut self) {
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-    }
-
-    fn add_device(&mut self, builder: impl FnOnce(Id) -> CasimirDevice) -> Result<Id, Error> {
-        for slot in &mut self.devices {
-            if slot.is_none() {
-                let id = self.next_id;
-                *slot = Some(builder(id));
-                self.next_id += 1;
-                self.wake();
-                return Ok(id);
-            }
-        }
-        Err(Error::MaxConnectionsReached)
-    }
-
-    fn disconnect(&mut self, n: usize) {
-        let Some(id) = self.devices.get_mut(n).and_then(Option::take).map(|d| d.id) else {
-            return;
-        };
-        self.context.lock().remove(&id);
-        for device in self.devices.iter().flatten() {
-            device
-                .rf_tx
-                .send(
-                    rf::DeactivateNotification {
-                        type_: rf::DeactivateType::Discovery,
-                        reason: rf::DeactivateReason::RfLinkLoss,
-                        sender: id,
-                        receiver: device.id,
-                        bitrate: rf::BitRate::BitRate106KbitS,
-                        power_level: 255,
-                        technology: rf::Technology::NfcA,
-                        protocol: rf::Protocol::Undetermined,
-                    }
-                    .try_into()
-                    .expect("failed to serialize notification"),
-                )
-                .expect("failed to send deactive notification");
-        }
-    }
-
-    fn send(&self, packet: &rf::RfPacket) -> Result<(), mpsc::error::SendError<rf::RfPacket>> {
+impl RfFilter for PositionFilter {
+    fn allow_rx(&self, sender: Id, receiver: Id, _packet: &rf::RfPacket) -> bool {
         let context = self.context.lock();
-        for device in self.devices.iter().flatten() {
-            if packet.sender() != device.id
-                && (packet.receiver() == u16::MAX || packet.receiver() == device.id)
-                && context.get(&device.id).map(|info| info.position)
-                    == context.get(&packet.sender()).map(|info| info.position)
-            {
-                device.rf_tx.send(packet.to_owned())?;
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl Future for Scene {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
-        for n in 0..MAX_DEVICES {
-            let dropped = match self.devices.get_mut(n).and_then(Option::as_mut) {
-                Some(device) => match device.task.as_mut().poll(cx) {
-                    Poll::Ready(Ok(())) => {
-                        warn!("device {n} task finished unexpectedly");
-                        true
-                    }
-                    Poll::Ready(Err(err)) => {
-                        warn!("dropping device {n}: {err}");
-                        true
-                    }
-                    Poll::Pending => false,
-                },
-                None => false,
-            };
-            if dropped {
-                self.disconnect(n);
-            }
-        }
-        self.waker = Some(cx.waker().clone());
-        Poll::Pending
+        matches!(
+            (context.get(&sender), context.get(&receiver)),
+            (Some(a), Some(b)) if a.position == b.position
+        )
     }
 }
 
 #[derive(Clone)]
 struct Service {
-    context: std::sync::Arc<Mutex<HashMap<Id, DeviceInformation>>>,
+    context: Arc<Mutex<HashMap<Id, DeviceInformation>>>,
 }
 
 impl From<&DeviceInformation> for casimir::Device {
@@ -274,15 +171,17 @@ async fn run() -> Result<(), Error> {
     let opt: Opt = argh::from_env();
     let nci_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opt.nci)).await?;
     let rf_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opt.rf)).await?;
-    let (rf_tx, mut rf_rx) = mpsc::unbounded_channel();
-    let mut scene = Scene::new();
+    let context = Arc::new(Mutex::new(HashMap::new()));
+    let mut casimir =
+        Casimir::with_rf_filter(Box::new(PositionFilter { context: context.clone() }));
+    let mut transport = Transport::new();
 
     info!("Listening for NCI connections at address 127.0.0.1:{}", opt.nci);
     info!("Listening for RF connections at address 127.0.0.1:{}", opt.rf);
     info!("Listening for gRPC connections at address 127.0.0.1:{}", opt.grpc);
 
-    let env = std::sync::Arc::new(grpcio::Environment::new(1));
-    let service = casimir_grpc::create_casimir(Service { context: scene.context.clone() });
+    let env = Arc::new(grpcio::Environment::new(1));
+    let service = casimir_grpc::create_casimir(Service { context: context.clone() });
     let quota = grpcio::ResourceQuota::new(Some("CasimirQuota")).resize_memory(1024 * 1024);
     let channel_builder = grpcio::ChannelBuilder::new(env.clone()).set_resource_quota(quota);
 
@@ -302,36 +201,44 @@ async fn run() -> Result<(), Error> {
                 let (socket, addr) = result?;
                 info!("Incoming NCI connection from {addr}");
                 let (socket_rx, socket_tx) = socket.into_split();
-                match scene.add_device(|id| CasimirDevice::nci(id, socket_rx, socket_tx, rf_tx.clone())) {
+                let now = tokio::time::Instant::now().into_std();
+                match casimir.add_controller(now) {
                     Ok(id) => {
-                        scene.context.lock().insert(id, DeviceInformation {
-                            id, position: u32::from(id), r#type: DeviceType::Nci
+                        context.lock().insert(id, DeviceInformation {
+                            id, position: u32::from(id), r#type: DeviceType::Nci,
                         });
+                        transport.attach_nci(id, socket_rx, socket_tx);
                         info!("Accepted NCI connection from {addr} with id {id}");
                     }
-                    Err(err) => error!("Failed to accept NCI connection from {addr}: {err}")
+                    Err(err) => error!("Failed to accept NCI connection from {addr}: {err}"),
                 }
             },
             result = rf_listener.accept() => {
                 let (socket, addr) = result?;
                 info!("Incoming RF connection from {addr}");
                 let (socket_rx, socket_tx) = socket.into_split();
-                match scene.add_device(|id| CasimirDevice::rf(id, socket_rx, socket_tx, rf_tx.clone())) {
+                match casimir.add_rf_device() {
                     Ok(id) => {
-                        scene.context.lock().insert(id, DeviceInformation {
-                            id, position: u32::from(id), r#type: DeviceType::Rf
+                        context.lock().insert(id, DeviceInformation {
+                            id, position: u32::from(id), r#type: DeviceType::Rf,
                         });
+                        transport.attach_rf(id, socket_rx, socket_tx);
                         info!("Accepted RF connection from {addr} with id {id}");
                     }
-                    Err(err) => error!("Failed to accept RF connection from {addr}: {err}")
+                    Err(err) => error!("Failed to accept RF connection from {addr}: {err}"),
                 }
             },
-            () = &mut scene => (),
-            result = rf_rx.recv() => {
-                let packet = result.ok_or(Error::RfChannelClosed)?;
-                scene.send(&packet)?;
-            }
+            now = Transport::wait_for_tick(casimir.next_deadline()) => {
+                casimir.tick(now);
+            },
+            Some(event) = transport.next_event() => {
+                let now = tokio::time::Instant::now().into_std();
+                if let Some(id) = transport.handle_event(&mut casimir, event, now) {
+                    context.lock().remove(&id);
+                }
+            },
         }
+        transport.drain_outputs(&mut casimir);
     }
 }
 
