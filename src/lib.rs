@@ -36,7 +36,11 @@ use tokio::sync::mpsc;
 
 pub mod controller;
 pub mod crc;
+mod drain_queue;
 pub mod packets;
+pub mod scene;
+
+pub use scene::{Casimir, NciPacket, RfFilter};
 
 use controller::Controller;
 use packets::{nci, rf};
