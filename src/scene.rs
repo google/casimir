@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::{
-    Id, MAX_DEVICES,
     controller::{self, Controller},
     drain_queue::DrainQueue,
     packets::rf,
@@ -51,6 +50,13 @@ pub enum Error {
 
 /// Result returned by Casimir scene operations.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The maximum number of devices supported by the emulator.
+pub const MAX_DEVICES: usize = 128;
+
+/// Device identifier, unique for the lifetime of active connections and never
+/// equal to the RF broadcast sentinel `u16::MAX`.
+pub type Id = u16;
 
 /// Serialized NCI packet segment exchanged with a host transport.
 pub type NciPacket = Vec<u8>;

@@ -24,17 +24,24 @@
     )
 )]
 
+mod transport;
+
 use argh::FromArgs;
-use casimir::{Device, Scene};
+use casimir::Casimir;
 use command_fds::inherited::{InheritedFdError, init_inherited_fds, take_fd_ownership};
 use log::{error, info};
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::pin::Pin;
-use std::process::ExitCode;
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    pin::Pin,
+    process::ExitCode,
+};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, UnixListener};
-use tokio::select;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, UnixListener},
+    select,
+};
+use transport::Transport;
 
 #[derive(Error, Debug)]
 enum Error {
@@ -66,7 +73,6 @@ struct Opt {
 /// Abstraction between different server sources
 enum Listener {
     Tcp(TcpListener),
-    #[allow(unused)]
     Unix(UnixListener),
 }
 
@@ -146,27 +152,43 @@ async fn run() -> Result<(), Error> {
         }
     };
 
-    let mut scene = Scene::new();
+    let mut casimir = Casimir::new();
+    let mut transport = Transport::new();
+
     loop {
         select! {
             result = nci_listener.accept_split() => {
                 let (socket_rx, socket_tx, addr) = result?;
                 info!("Incoming NCI connection from {addr}");
-                match scene.add_device(|id, rf_tx| Device::nci(id, socket_rx, socket_tx, rf_tx)) {
-                    Ok(id) => info!("Accepted NCI connection from {addr} in slot {id}"),
-                    Err(err) => error!("Failed to accept NCI connection from {addr}: {err}")
+                let now = tokio::time::Instant::now().into_std();
+                match casimir.add_controller(now) {
+                    Ok(id) => {
+                        transport.attach_nci(id, socket_rx, socket_tx);
+                        info!("Accepted NCI connection from {addr} in slot {id}");
+                    }
+                    Err(err) => error!("Failed to accept NCI connection from {addr}: {err}"),
                 }
             },
             result = rf_listener.accept_split() => {
                 let (socket_rx, socket_tx, addr) = result?;
                 info!("Incoming RF connection from {addr}");
-                match scene.add_device(|id, rf_tx| Device::rf(id, socket_rx, socket_tx, rf_tx)) {
-                    Ok(id) => info!("Accepted RF connection from {addr} in slot {id}"),
-                    Err(err) => error!("Failed to accept RF connection from {addr}: {err}")
+                match casimir.add_rf_device() {
+                    Ok(id) => {
+                        transport.attach_rf(id, socket_rx, socket_tx);
+                        info!("Accepted RF connection from {addr} in slot {id}");
+                    }
+                    Err(err) => error!("Failed to accept RF connection from {addr}: {err}"),
                 }
             },
-            () = &mut scene => (),
+            now = Transport::wait_for_tick(casimir.next_deadline()) => {
+                casimir.tick(now);
+            },
+            Some(event) = transport.next_event() => {
+                let now = tokio::time::Instant::now().into_std();
+                let _ = transport.handle_event(&mut casimir, event, now);
+            },
         }
+        transport.drain_outputs(&mut casimir);
     }
 }
 

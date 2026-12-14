@@ -47,17 +47,18 @@ rust_library(
     },
     deps = [
         "@bytes",
-        "@futures",
         "@log",
         "@pdl-runtime",
         "@thiserror",
-        "@tokio",
     ],
 )
 
 rust_binary(
     name = "casimir",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/main.rs",
+        "src/transport.rs",
+    ],
     edition = "2024",
     deps = [
         ":casimir_lib",
@@ -65,6 +66,7 @@ rust_binary(
         "@command-fds",
         "@env_logger",
         "@log",
+        "@pdl-runtime",
         "@thiserror",
         "@tokio",
     ],

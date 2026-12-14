@@ -16,7 +16,7 @@
 //! Based on ISO/IEC_13239 (FCS 16 bit, CCITT)
 //! ISO/IEC_15693-3 Annex C used for additional reference
 
-use crate::rf;
+use crate::packets::rf;
 
 /// Error describing why CRC verification failed
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
