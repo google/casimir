@@ -31,6 +31,7 @@ type Result<T> = std::result::Result<T, ConfigError>;
 
 const DEFAULT_TOTAL_DURATION: u16 = 1000;
 const DEFAULT_LA_BIT_FRAME_SDD: u8 = 0x10;
+const DEFAULT_LA_PLATFORM_CONFIG: u8 = 0x0c;
 const DEFAULT_LA_SEL_INFO: u8 = 0x60; // Supports ISO-DEP and NFC-DEP.
 const DEFAULT_LA_NFCID1: [u8; 4] = [0x08, 0x00, 0x00, 0x00];
 const DEFAULT_LI_A_RATS_TB1: u8 = 0x70;
@@ -61,7 +62,7 @@ const DEFAULTS: &[(nci::ConfigParameterId, &[u8])] = &[
     (nci::ConfigParameterId::PnAtrReqConfig, &[0x30]), // [NCI] Table 30
     (nci::ConfigParameterId::PvDevicesLimit, &[0xff]),
     (nci::ConfigParameterId::LaBitFrameSdd, &[DEFAULT_LA_BIT_FRAME_SDD]),
-    (nci::ConfigParameterId::LaPlatformConfig, &[0x0c]),
+    (nci::ConfigParameterId::LaPlatformConfig, &[DEFAULT_LA_PLATFORM_CONFIG]),
     (nci::ConfigParameterId::LaSelInfo, &[DEFAULT_LA_SEL_INFO]), // [NCI] Table 34
     (nci::ConfigParameterId::LaNfcid1, &DEFAULT_LA_NFCID1),
     (nci::ConfigParameterId::LbSensbInfo, &[0x01]), // [NCI] Table 36; supports ISO-DEP.
@@ -149,6 +150,10 @@ impl ConfigParameters {
 
     pub(super) fn la_bit_frame_sdd(&self) -> u8 {
         self.get_u8(nci::ConfigParameterId::LaBitFrameSdd).unwrap_or(DEFAULT_LA_BIT_FRAME_SDD)
+    }
+
+    pub(super) fn la_platform_config(&self) -> u8 {
+        self.get_u8(nci::ConfigParameterId::LaPlatformConfig).unwrap_or(DEFAULT_LA_PLATFORM_CONFIG)
     }
 
     pub(super) fn la_sel_info(&self) -> u8 {

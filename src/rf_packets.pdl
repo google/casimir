@@ -148,7 +148,9 @@ packet NfcAPollResponse : RfPacket (technology = NFC_A, packet_type = POLL_RESPO
     // - `10b`: Configured for the NFC-DEP Protocol
     // - `11b`: Configured for the NFC-DEP Protocol and Type 4A Tag Platform
     int_protocol : 2,
-    _reserved_ : 6,
+    // Cf [DIGITAL] Table 10: Byte 2 of SENS_RES (bits b4..b1, LA_PLATFORM_CONFIG)
+    platform_config : 4,
+    _reserved_ : 2,
     // Cf [DIGITAL] Table 10: Byte 1 of SENS_RES (Anticollision Information)
     bit_frame_sdd: 8,
 }

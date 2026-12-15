@@ -259,6 +259,7 @@ class PollCommand(RfPacket):
 class NfcAPollResponse(RfPacket):
     nfcid1: bytearray = field(kw_only=True, default_factory=bytearray)
     int_protocol: int = field(kw_only=True, default=0)
+    platform_config: int = field(kw_only=True, default=0)
     bit_frame_sdd: int = field(kw_only=True, default=0)
 
     def __post_init__(self):
@@ -280,6 +281,7 @@ class NfcAPollResponse(RfPacket):
         if len(span) < 2:
             raise Exception('Invalid packet size')
         fields['int_protocol'] = (span[0] >> 0) & 0x3
+        fields['platform_config'] = (span[0] >> 2) & 0xf
         fields['bit_frame_sdd'] = span[1]
         span = span[2:]
         return NfcAPollResponse(**fields), span
@@ -291,7 +293,10 @@ class NfcAPollResponse(RfPacket):
         if self.int_protocol > 3:
             print(f"Invalid value for field NfcAPollResponse::int_protocol: {self.int_protocol} > 3; the value will be truncated")
             self.int_protocol &= 3
-        _span.append((self.int_protocol << 0))
+        if self.platform_config > 15:
+            print(f"Invalid value for field NfcAPollResponse::platform_config: {self.platform_config} > 15; the value will be truncated")
+            self.platform_config &= 15
+        _span.append((self.int_protocol << 0) | (self.platform_config << 2))
         if self.bit_frame_sdd > 255:
             print(f"Invalid value for field NfcAPollResponse::bit_frame_sdd: {self.bit_frame_sdd} > 255; the value will be truncated")
             self.bit_frame_sdd &= 255

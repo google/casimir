@@ -273,6 +273,7 @@ fn test_config_parameters_defaults() {
     assert_eq!(params.get(nci::ConfigParameterId::PaDevicesLimit).unwrap(), vec![0xff]);
     assert_eq!(params.la_sel_info(), 0x60);
     assert_eq!(params.la_bit_frame_sdd(), 0x10);
+    assert_eq!(params.la_platform_config(), 0x0c);
     assert_eq!(params.get(nci::ConfigParameterId::LaPlatformConfig).unwrap(), vec![0x0c]);
     assert_eq!(params.get(nci::ConfigParameterId::LlcpVersion).unwrap(), vec![0x00]);
 }
@@ -735,6 +736,7 @@ fn test_controller_receive_rf_packets() {
         power_level: 255,
         nfcid1: vec![0x08, 0x01, 0x02, 0x03],
         int_protocol: 0x01,
+        platform_config: 0x00,
         bit_frame_sdd: 0x08,
     }
     .try_into()
@@ -777,6 +779,84 @@ fn test_controller_receive_rf_packets() {
 }
 
 #[test]
+fn listen_mode_sends_la_platform_config_in_nfca_poll_response() {
+    let now = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, now);
+
+    controller.state.rf_state = RfState::Discovery;
+    // Upper RFU bits (0x10) must be masked off when packing 4-bit platform_config.
+    controller
+        .state
+        .config_parameters
+        .set(nci::ConfigParameterId::LaPlatformConfig, &[0x13])
+        .unwrap();
+    controller.state.config_parameters.set(nci::ConfigParameterId::LaBitFrameSdd, &[0x04]).unwrap();
+    controller.state.config_parameters.set(nci::ConfigParameterId::LaSelInfo, &[0x20]).unwrap();
+    controller
+        .state
+        .config_parameters
+        .set(nci::ConfigParameterId::LaNfcid1, &[0x04, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
+        .unwrap();
+    controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+    let poll_cmd: rf::RfPacket = rf::PollCommand {
+        sender: PEER_ID,
+        receiver: u16::MAX,
+        technology: rf::Technology::NfcA,
+        protocol: rf::Protocol::Undetermined,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: 255,
+        format: rf::PollingFrameFormat::Short,
+        payload: vec![],
+    }
+    .try_into()
+    .unwrap();
+
+    assert!(controller.receive_rf(&poll_cmd, now).is_ok());
+
+    let sent = controller.drain_rf().next().unwrap();
+    let rf::RfPacketChild::NfcAPollResponse(sent_resp) = sent.specialize().unwrap() else {
+        panic!("expected NfcAPollResponse, got {sent:?}");
+    };
+    assert_eq!(sent_resp.platform_config(), 0x03);
+}
+
+#[test]
+fn poll_mode_places_platform_config_in_sens_res_byte2() {
+    let now = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, now);
+
+    controller.state.rf_state = RfState::Discovery;
+    controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+        discovery_frequency: 1,
+    }];
+    let poll_resp: rf::RfPacket = rf::NfcAPollResponse {
+        sender: PEER_ID,
+        receiver: NFCC_ID,
+        protocol: rf::Protocol::IsoDep,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: 255,
+        nfcid1: vec![0x04, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        int_protocol: 0x01,
+        platform_config: 0x03,
+        bit_frame_sdd: 0x04,
+    }
+    .try_into()
+    .unwrap();
+
+    assert!(controller.receive_rf(&poll_resp, now).is_ok());
+
+    let params = nci::NfcAPollModeTechnologySpecificParameters::decode_full(
+        &controller.state.rf_poll_responses[0].rf_technology_specific_parameters,
+    )
+    .unwrap();
+    assert_eq!(params.sens_res(), 0x0344);
+}
+
+#[test]
 fn test_idle_controller_has_no_deadline() {
     let controller = Controller::new(NFCC_ID, Instant::now());
     assert_eq!(controller.next_deadline(), None);
@@ -815,6 +895,7 @@ fn test_discovery_poll_cycle_and_next_deadline() {
         power_level: 255,
         nfcid1: vec![0x08, 0x01, 0x02, 0x03],
         int_protocol: 0x01,
+        platform_config: 0x00,
         bit_frame_sdd: 0x08,
     }
     .try_into()
@@ -1063,6 +1144,7 @@ fn test_wait_for_host_select_delayed_select_refreshes_inactivity_timer() {
             power_level: 255,
             nfcid1: vec![0x08, 0x01, 0x02, u8::try_from(sender).unwrap()],
             int_protocol: 0x01,
+            platform_config: 0x00,
             bit_frame_sdd: 0x08,
         }
         .try_into()
@@ -1944,6 +2026,7 @@ fn nfca_poll_response_packet(sender: u16) -> Result<rf::RfPacket> {
         power_level: DEFAULT_POWER_LEVEL,
         nfcid1: TEST_NFCID1.to_vec(),
         int_protocol: ISODEP_INT_PROTOCOL,
+        platform_config: 0x00,
         bit_frame_sdd: DEFAULT_BIT_FRAME_SDD,
     }
     .try_into()?)
