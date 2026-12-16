@@ -607,6 +607,7 @@ impl Controller {
                 power_level: 255,
                 nfcid1: self.state.nfcid1(),
                 int_protocol: self.state.config_parameters.la_sel_info() >> 5,
+                platform_config: self.state.config_parameters.la_platform_config() & 0x0f,
                 bit_frame_sdd: self.state.config_parameters.la_bit_frame_sdd(),
             })?;
         }
@@ -635,7 +636,8 @@ impl Controller {
             7 => 0x40,
             10 => 0x80,
             len => return Err(Error::InvalidNfcid1Length(len)),
-        } | u16::from(cmd.bit_frame_sdd());
+        } | u16::from(cmd.bit_frame_sdd())
+            | (u16::from(cmd.platform_config()) << 8);
 
         for rf_protocol in rf_protocols {
             self.state.add_poll_response(RfPollResponse {
