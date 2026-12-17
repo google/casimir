@@ -193,7 +193,7 @@ fn test_observe_mode_and_exit_frame_timeout() {
 
     controller.tick(resume_at).unwrap();
     assert!(controller.state.exit_frame_start_time.is_none());
-    assert_eq!(controller.state.passive_observe_mode, nci::TechnologyMask::AllOn.into());
+    assert_eq!(controller.state.passive_observe_mode, u8::from(nci::TechnologyMask::AllOn));
     assert_eq!(controller.next_deadline(), Some(t0 + RF_INACTIVITY_TIMEOUT));
     let resumed = read_nci(&mut controller);
     assert_eq!(resumed[..2], [0x6f, 0x0c]);
@@ -656,7 +656,7 @@ fn test_controller_android_observe_mode() {
         passive_observe_mode: nci::PassiveObserveMode::try_from(0x01).unwrap(),
     };
     assert!(controller.android_passive_observe_mode(&observe_cmd, now).is_ok());
-    assert_eq!(controller.state.passive_observe_mode, nci::TechnologyMask::AllOn.into());
+    assert_eq!(controller.state.passive_observe_mode, u8::from(nci::TechnologyMask::AllOn));
 
     // 2. Query Observe Mode
     let query_cmd = nci::AndroidQueryPassiveObserveModeCommand {};
@@ -667,7 +667,7 @@ fn test_controller_android_observe_mode() {
         passive_observe_mode: nci::PassiveObserveMode::try_from(0x00).unwrap(),
     };
     assert!(controller.android_passive_observe_mode(&disable_cmd, now).is_ok());
-    assert_eq!(controller.state.passive_observe_mode, nci::TechnologyMask::AllOff.into());
+    assert_eq!(controller.state.passive_observe_mode, u8::from(nci::TechnologyMask::AllOff));
 }
 
 #[test]
@@ -1107,7 +1107,7 @@ fn test_exit_frame_default_timeout_and_resumed_notification() {
     assert_eq!(controller.next_deadline(), Some(resume_at));
 
     controller.tick(resume_at).unwrap();
-    assert_eq!(controller.state.passive_observe_mode, nci::TechnologyMask::AllOn.into());
+    assert_eq!(controller.state.passive_observe_mode, u8::from(nci::TechnologyMask::AllOn));
     assert_eq!(controller.next_deadline(), Some(t0 + RF_INACTIVITY_TIMEOUT));
     assert_eq!(read_nci(&mut controller)[..2], [0x6f, 0x0c]);
 

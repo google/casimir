@@ -418,7 +418,7 @@ impl Controller {
                     },
                 })?;
             }
-            if self.state.passive_observe_mode != nci::PassiveObserveMode::Disable.into() {
+            if self.state.passive_observe_mode != u8::from(nci::PassiveObserveMode::Disable) {
                 self.send_control(nci::AndroidPollingLoopNotification {
                     polling_frames: vec![nci::PollingFrame {
                         frame_type: nci::PollingFrameType::RemoteField,
@@ -495,7 +495,7 @@ impl Controller {
             _ => (false, data.to_vec()),
         };
 
-        if self.state.passive_observe_mode != nci::PassiveObserveMode::Disable.into() {
+        if self.state.passive_observe_mode != u8::from(nci::PassiveObserveMode::Disable) {
             if self.has_exit_frame(&data, technology)
                 || (technology == rf::Technology::NfcA && (data == [0x52] || data == [0x26]))
             {
@@ -505,7 +505,7 @@ impl Controller {
                     _ => return Err(Error::UnsupportedExitFrameTechnology(technology)),
                 };
                 self.state.last_observe_mode_state = Some(self.state.passive_observe_mode);
-                self.state.passive_observe_mode = nci::PassiveObserveMode::Disable.into();
+                self.state.passive_observe_mode = u8::from(nci::PassiveObserveMode::Disable);
                 self.state.exit_frame_start_time = Some(now);
                 self.sync_observe_mode_timers(now + POLL_INTERVAL);
 
