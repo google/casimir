@@ -2291,3 +2291,28 @@ fn test_exit_frame_masks_both_expected_and_actual_bytes() {
     assert!(nfcc.has_exit_frame(&[0xaf, 0x1f], rf::Technology::NfcA));
     assert!(!nfcc.has_exit_frame(&[0x0e, 0x10], rf::Technology::NfcA));
 }
+
+#[test]
+fn test_dynamic_conn_data_preserves_conn_id_without_overflow() -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    for raw_conn_id in [2u8, 14, 15] {
+        let conn_id = nci::ConnId::try_from(raw_conn_id).unwrap();
+        let pkt = nci::DataPacket {
+            mt: nci::MessageType::Data,
+            conn_id,
+            cr: 0,
+            payload: vec![0xaa, 0xbb],
+        };
+        nfcc.handle_nci(&pkt.encode_to_vec()?, peers.now)?;
+
+        let echoed = nci::DataPacket::decode(&read_nci(&mut nfcc)).unwrap().0;
+        assert_eq!(echoed.conn_id(), conn_id);
+        assert_eq!(echoed.payload(), &vec![0xaa, 0xbb]);
+
+        let credits = encode(nci::CoreConnCreditsNotification {
+            connections: vec![nci::ConnectionCredits { conn_id, credits: 1 }],
+        });
+        assert_eq!(read_nci(&mut nfcc), credits);
+    }
+    Ok(())
+}

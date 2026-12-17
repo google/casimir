@@ -126,23 +126,20 @@ impl Controller {
         info!("[{}] received data on HCI logical connection", self.id);
     }
 
-    fn dynamic_conn_data(&mut self, conn_id: u8, packet: &nci::DataPacket) -> Result<()> {
+    fn dynamic_conn_data(&mut self, conn_id: nci::ConnId, packet: &nci::DataPacket) -> Result<()> {
         info!("[{}] received data on dynamic logical connection", self.id);
         let response = packet.payload();
 
         self.send_data(nci::DataPacket {
             mt: nci::MessageType::Data,
-            conn_id: nci::ConnId::from_dynamic(conn_id),
+            conn_id,
             cr: 0,
             payload: response.to_vec(),
         })?;
 
         // Resplenish the credit count for the HCI Connection.
         self.send_control(nci::CoreConnCreditsNotification {
-            connections: vec![nci::ConnectionCredits {
-                conn_id: nci::ConnId::from_dynamic(conn_id),
-                credits: 1,
-            }],
+            connections: vec![nci::ConnectionCredits { conn_id, credits: 1 }],
         })
     }
 
@@ -155,7 +152,7 @@ impl Controller {
                 self.hci_conn_data();
                 Ok(())
             }
-            nci::ConnId::Dynamic(id) => self.dynamic_conn_data(*id, packet),
+            conn_id @ nci::ConnId::Dynamic(_) => self.dynamic_conn_data(conn_id, packet),
         }
     }
 
