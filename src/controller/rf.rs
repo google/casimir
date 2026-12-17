@@ -819,6 +819,9 @@ impl Controller {
         use rf::DeactivateType::{Discovery, IdleMode, SleepAfMode, SleepMode};
 
         info!("[{}] deactivate_notification()", self.id);
+        if self.state.rf_state == RfState::Discovery {
+            self.state.rf_poll_responses.retain(|r| r.id != cmd.sender());
+        }
 
         let mut next_state = match (self.state.rf_state, cmd.type_()) {
             (
