@@ -2272,3 +2272,22 @@ fn test_discovery_repeated_poll_command_refreshes_field_timer() -> Result<()> {
     assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
     Ok(())
 }
+
+#[test]
+fn test_exit_frame_masks_both_expected_and_actual_bytes() {
+    let (_, mut nfcc) = setup();
+    let cmd = nci::AndroidSetPassiveObserverExitFrameCommand {
+        more: 0,
+        timeout: 1000,
+        exit_frames: vec![nci::ExitFrameEntry {
+            qualifier_type: 0x00,
+            // power_states=0x01, expected=[0xff, 0x15], mask=[0x0f, 0xf0]
+            field_value: vec![0x01, 0xff, 0x15, 0x0f, 0xf0],
+        }],
+    };
+    nfcc.android_set_passive_observer_exit_frames(&cmd).unwrap();
+
+    assert!(nfcc.has_exit_frame(&[0x0f, 0x10], rf::Technology::NfcA));
+    assert!(nfcc.has_exit_frame(&[0xaf, 0x1f], rf::Technology::NfcA));
+    assert!(!nfcc.has_exit_frame(&[0x0e, 0x10], rf::Technology::NfcA));
+}

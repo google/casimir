@@ -168,7 +168,7 @@ impl Controller {
             for ((&expected, &actual), &mask) in
                 exit_frame.data.iter().zip(polling_frame_data.iter()).zip(exit_frame.mask.iter())
             {
-                if expected != (actual & mask) {
+                if (expected & mask) != (actual & mask) {
                     continue 'frame_loop;
                 }
             }
