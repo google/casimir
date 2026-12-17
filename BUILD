@@ -33,8 +33,10 @@ rust_library(
         "src/controller/rf.rs",
         "src/controller/tests.rs",
         "src/crc.rs",
+        "src/drain_queue.rs",
         "src/lib.rs",
         "src/packets.rs",
+        "src/scene.rs",
         ":casimir_nci_packets_rust_gen",
         ":casimir_rf_packets_rust_gen",
     ],
@@ -45,17 +47,18 @@ rust_library(
     },
     deps = [
         "@bytes",
-        "@futures",
         "@log",
         "@pdl-runtime",
         "@thiserror",
-        "@tokio",
     ],
 )
 
 rust_binary(
     name = "casimir",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/main.rs",
+        "src/transport.rs",
+    ],
     edition = "2024",
     deps = [
         ":casimir_lib",
@@ -63,6 +66,7 @@ rust_binary(
         "@command-fds",
         "@env_logger",
         "@log",
+        "@pdl-runtime",
         "@thiserror",
         "@tokio",
     ],

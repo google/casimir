@@ -19,21 +19,6 @@
 #[error("NCI packet shorter than 3-byte header")]
 pub struct PacketTooShort;
 
-/// Error returned by packet framing and serialization helpers.
-#[derive(thiserror::Error, Debug)]
-#[non_exhaustive]
-pub enum Error {
-    /// Underlying I/O error while reading or writing a packet stream.
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    /// Failed to decode an NCI packet header.
-    #[error(transparent)]
-    Decode(#[from] pdl_runtime::DecodeError),
-    /// NCI packet was shorter than the 3-byte common header.
-    #[error(transparent)]
-    PacketTooShort(#[from] PacketTooShort),
-}
-
 /// NCI packet parser and serializer.
 pub mod nci {
     #[allow(
@@ -49,11 +34,6 @@ pub mod nci {
     }
 
     pub use generated::*;
-
-    use futures::stream::{self, Stream};
-    use pdl_runtime::Packet;
-    use std::pin::Pin;
-    use tokio::io::{AsyncRead, AsyncWrite};
 
     const PBF_MASK: u8 = 0x10;
 
@@ -111,54 +91,6 @@ pub mod nci {
         }
     }
 
-    /// Read NCI Control and Data packet segments received on the NCI
-    /// transport.
-    pub struct Reader {
-        socket: Pin<Box<dyn AsyncRead + Send>>,
-    }
-
-    /// Write NCI Control and Data packets received to the NCI transport.
-    /// Performs segmentation of the packets.
-    pub struct Writer {
-        socket: Pin<Box<dyn AsyncWrite + Send>>,
-    }
-
-    impl Reader {
-        /// Create an NCI reader from an NCI transport.
-        pub fn new<T: AsyncRead + Send + 'static>(rx: T) -> Self {
-            Reader { socket: Box::pin(rx) }
-        }
-
-        /// Read a single NCI packet segment (header and payload) from the
-        /// reader. Segmented packets are not re-assembled: the receiver needs
-        /// to see each segment of a Data Message to grant credits to the
-        /// sender, which waits for them before sending the next segment.
-        pub async fn read(&mut self) -> Result<Vec<u8>, super::Error> {
-            use tokio::io::AsyncReadExt;
-
-            const HEADER_SIZE: usize = 3;
-            let mut header_bytes = [0; HEADER_SIZE];
-
-            // Read the common packet header.
-            self.socket.read_exact(&mut header_bytes).await?;
-            let header = PacketHeader::decode_full(&header_bytes)?;
-
-            // Read the packet payload.
-            let payload_length = usize::from(header.payload_length());
-            let mut payload_bytes = vec![0; payload_length];
-            self.socket.read_exact(&mut payload_bytes).await?;
-
-            Ok([header_bytes.as_slice(), &payload_bytes].concat())
-        }
-
-        /// Convert this reader into a stream of NCI packet segments.
-        pub fn into_stream(self) -> impl Stream<Item = Result<Vec<u8>, super::Error>> + Send {
-            stream::try_unfold(self, |mut reader| async move {
-                Ok(Some((reader.read().await?, reader)))
-            })
-        }
-    }
-
     /// Segment a complete NCI Control or Data packet into frames whose payload
     /// is at most 255 bytes with updated Packet Boundary Flags.
     pub fn segment(packet: &[u8]) -> Result<Vec<Vec<u8>>, super::PacketTooShort> {
@@ -182,24 +114,6 @@ pub mod nci {
             if packet.is_empty() {
                 return Ok(segments);
             }
-        }
-    }
-
-    impl Writer {
-        /// Create an NCI writer from an NCI transport.
-        pub fn new<T: AsyncWrite + Send + 'static>(rx: T) -> Self {
-            Writer { socket: Box::pin(rx) }
-        }
-
-        /// Write a single NCI packet to the writer. The packet is automatically
-        /// segmented if the payload exceeds the maximum size limit.
-        pub async fn write(&mut self, packet: &[u8]) -> Result<(), super::Error> {
-            use tokio::io::AsyncWriteExt;
-
-            for segment in segment(packet)? {
-                self.socket.write_all(&segment).await?;
-            }
-            Ok(())
         }
     }
 }
@@ -309,23 +223,22 @@ impl From<rf::DeactivateReason> for nci::DeactivationReason {
 }
 #[cfg(test)]
 mod tests {
-    use super::nci;
+    use super::{PacketTooShort, nci};
 
-    #[tokio::test]
-    async fn test_nci_reader_reads_writer_segments() {
-        let (client, server) = tokio::io::duplex(4096);
-        let mut writer = nci::Writer::new(client);
-        let mut reader = nci::Reader::new(server);
-
+    #[test]
+    fn test_nci_segment_splits_oversized_payload() {
         let mut packet = vec![0x20, 0x02, 0x00];
         packet.extend(0u8..=255);
         packet.extend([0xaa, 0xbb, 0xcc, 0xdd]);
 
-        writer.write(&packet).await.unwrap();
-        let seg1 = reader.read().await.unwrap();
-        let seg2 = reader.read().await.unwrap();
+        let segments = nci::segment(&packet).unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0], [&[0x30, 0x02, 255], &packet[3..258]].concat());
+        assert_eq!(segments[1], [&[0x20, 0x02, 5], &packet[258..]].concat());
+    }
 
-        assert_eq!(seg1, [&[0x30, 0x02, 255], &packet[3..258]].concat());
-        assert_eq!(seg2, [&[0x20, 0x02, 5], &packet[258..]].concat());
+    #[test]
+    fn test_nci_segment_rejects_short_packet() {
+        assert_eq!(nci::segment(&[0x20, 0x02]), Err(PacketTooShort));
     }
 }

@@ -16,7 +16,6 @@ use_repo(
     "bytes",
     "command-fds",
     "env_logger",
-    "futures",
     "log",
     "pdl-compiler",
     "pdl-runtime",

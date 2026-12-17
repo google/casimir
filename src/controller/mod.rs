@@ -31,7 +31,10 @@ use rf::POLL_RESPONSE_TIMEOUT;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use crate::packets::{nci, rf as rf_packets};
+use crate::{
+    drain_queue::DrainQueue,
+    packets::{nci, rf as rf_packets},
+};
 
 /// Error returned by controller state transitions and packet handling.
 #[derive(thiserror::Error, Debug)]
@@ -301,23 +304,6 @@ impl State {
         }
     }
 }
-
-struct DrainQueue<'a, T>(&'a mut VecDeque<T>);
-
-impl<T> Iterator for DrainQueue<'_, T> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.pop_front()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.0.len();
-        (len, Some(len))
-    }
-}
-
-impl<T> ExactSizeIterator for DrainQueue<'_, T> {}
 
 /// State of an NFCC instance.
 pub struct Controller {
