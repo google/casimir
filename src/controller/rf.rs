@@ -352,16 +352,19 @@ impl Controller {
             }
         };
 
+        if status != nci::Status::Ok {
+            self.send_control(nci::RfDeactivateResponse { status })?;
+            return Ok(());
+        }
+
         // Update the state now to prevent interface activation from
         // completing if a remote device is being selected.
         (next_state, self.state.rf_state) = (self.state.rf_state, next_state);
         self.state.clear_data_segments(nci::ConnId::StaticRf);
-        if status == nci::Status::Ok {
-            if self.state.rf_state == RfState::Discovery {
-                self.enter_discovery(now + POLL_INTERVAL);
-            } else {
-                self.clear_discovery_timers();
-            }
+        if self.state.rf_state == RfState::Discovery {
+            self.enter_discovery(now + POLL_INTERVAL);
+        } else {
+            self.clear_discovery_timers();
         }
 
         self.send_control(nci::RfDeactivateResponse { status })?;

@@ -2413,3 +2413,41 @@ fn test_deactivate_notification_prunes_departed_peer_from_poll_responses() {
         encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
     );
 }
+
+#[test]
+fn test_rejected_rf_deactivate_emits_no_rf_packet() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.rf_state = RfState::WaitForSelectResponse {
+        id: PEER_ID,
+        rf_discovery_id: 0,
+        rf_interface: nci::RfInterfaceType::IsoDep,
+        rf_protocol: rf::Protocol::IsoDep,
+        rf_technology: rf::Technology::NfcA,
+    };
+
+    controller
+        .handle_nci(
+            &encode(nci::RfDeactivateCommand {
+                deactivation_type: nci::DeactivationType::Discovery,
+            }),
+            t0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDeactivateResponse { status: nci::Status::SemanticError })
+    );
+    assert!(controller.drain_rf().next().is_none());
+    assert_eq!(
+        controller.state.rf_state,
+        RfState::WaitForSelectResponse {
+            id: PEER_ID,
+            rf_discovery_id: 0,
+            rf_interface: nci::RfInterfaceType::IsoDep,
+            rf_protocol: rf::Protocol::IsoDep,
+            rf_technology: rf::Technology::NfcA,
+        }
+    );
+}
