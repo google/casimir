@@ -2316,3 +2316,40 @@ fn test_dynamic_conn_data_preserves_conn_id_without_overflow() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn test_dual_poll_listen_collision_resolves_without_deadlock() {
+    let t0 = Instant::now();
+    let mut casimir = crate::Casimir::new();
+    let a = casimir.add_controller(t0).unwrap();
+    let b = casimir.add_controller(t0).unwrap();
+
+    let dual_discover = encode(nci::RfDiscoverCommand {
+        configurations: vec![
+            nci::DiscoverConfiguration {
+                technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                discovery_frequency: 1,
+            },
+            nci::DiscoverConfiguration {
+                technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+                discovery_frequency: 1,
+            },
+        ],
+    });
+    casimir.handle_nci(a, &dual_discover, t0).unwrap();
+    casimir.handle_nci(b, &dual_discover, t0).unwrap();
+    let _ = casimir.drain_nci().count();
+
+    let poll_at = casimir.next_deadline().unwrap();
+    casimir.tick(poll_at);
+    let finish_at = casimir.next_deadline().unwrap();
+    casimir.tick(finish_at);
+
+    let activated: Vec<_> = casimir
+        .drain_nci()
+        .filter(|(_, pkt)| pkt.get(..2) == Some(&[0x61, 0x05]))
+        .map(|(id, _)| id)
+        .collect();
+    assert!(activated.contains(&a));
+    assert!(activated.contains(&b));
+}

@@ -674,6 +674,9 @@ impl Controller {
         match self.state.rf_state {
             RfState::Discovery | RfState::Idle | RfState::ListenActive { .. } => (),
             RfState::ListenSleep { id } if id == cmd.sender() => (),
+            // Break symmetric dual-poll collisions deterministically so the higher ID yields.
+            RfState::WaitForSelectResponse { id, .. }
+                if id == cmd.sender() && self.id > cmd.sender() => {}
             _ => {
                 return Ok(());
             }
