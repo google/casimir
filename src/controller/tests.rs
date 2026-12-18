@@ -953,6 +953,7 @@ fn test_empty_poll_cycle_keeps_200ms_cadence() {
 fn test_rf_inactivity_deadline_deactivates_and_clears() {
     let t0 = Instant::now();
     let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.rf_state = RfState::Discovery;
     controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
         technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
         discovery_frequency: 1,
@@ -2412,4 +2413,97 @@ fn test_deactivate_notification_prunes_departed_peer_from_poll_responses() {
         casimir.drain_nci().next().unwrap().1,
         encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
     );
+}
+
+fn t4at_select(sender: u16) -> rf::RfPacket {
+    rf::IsoDepT4ATSelectCommand {
+        sender,
+        receiver: NFCC_ID,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: 255,
+        param: 0x80,
+    }
+    .try_into()
+    .unwrap()
+}
+
+#[test]
+fn test_idle_controller_ignores_t4at_select_command() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+    assert_eq!(controller.state.rf_state, RfState::Idle);
+
+    controller.handle_rf(&t4at_select(PEER_ID), t0).unwrap();
+
+    assert_eq!(controller.state.rf_state, RfState::Idle);
+    assert!(controller.drain_nci().next().is_none());
+    assert!(controller.drain_rf().next().is_none());
+}
+
+#[test]
+fn test_listen_active_controller_ignores_second_poller_select() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+    controller.state.rf_state = RfState::ListenActive {
+        id: PEER_ID,
+        rf_technology: rf::Technology::NfcA,
+        rf_protocol: rf::Protocol::IsoDep,
+        rf_interface: nci::RfInterfaceType::IsoDep,
+    };
+
+    controller.handle_rf(&t4at_select(PEER_ID + 1), t0).unwrap();
+
+    assert_eq!(
+        controller.state.rf_state,
+        RfState::ListenActive {
+            id: PEER_ID,
+            rf_technology: rf::Technology::NfcA,
+            rf_protocol: rf::Protocol::IsoDep,
+            rf_interface: nci::RfInterfaceType::IsoDep,
+        }
+    );
+    assert!(controller.drain_nci().next().is_none());
+    assert!(controller.drain_rf().next().is_none());
+}
+
+#[test]
+fn test_observe_mode_blocks_t4at_select_command() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.rf_state = RfState::Discovery;
+    controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+    controller.state.passive_observe_mode = u8::from(nci::TechnologyMask::NfcA);
+
+    controller.handle_rf(&t4at_select(PEER_ID), t0).unwrap();
+
+    assert_eq!(controller.state.rf_state, RfState::Discovery);
+    assert!(controller.drain_nci().next().is_none());
+    assert!(controller.drain_rf().next().is_none());
+}
+
+#[test]
+fn test_nfc_b_observe_mask_allows_nfc_a_t4at_select() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.rf_state = RfState::Discovery;
+    controller.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+    controller.state.passive_observe_mode = u8::from(nci::TechnologyMask::NfcB);
+
+    controller.handle_rf(&t4at_select(PEER_ID), t0).unwrap();
+
+    assert!(matches!(controller.state.rf_state, RfState::ListenActive { id: PEER_ID, .. }));
 }

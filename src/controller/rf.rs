@@ -667,12 +667,14 @@ impl Controller {
             matches!(config.technology_and_mode, nci::RfTechnologyAndMode::NfcAPassiveListenMode)
         });
 
-        if !supports_listen {
+        if !supports_listen
+            || self.state.passive_observe_mode & u8::from(nci::TechnologyMask::NfcA) != 0
+        {
             return Ok(());
         }
 
         match self.state.rf_state {
-            RfState::Discovery | RfState::Idle | RfState::ListenActive { .. } => (),
+            RfState::Discovery => (),
             RfState::ListenSleep { id } if id == cmd.sender() => (),
             // Break symmetric dual-poll collisions deterministically so the higher ID yields.
             RfState::WaitForSelectResponse { id, .. }
