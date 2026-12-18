@@ -2413,3 +2413,32 @@ fn test_deactivate_notification_prunes_departed_peer_from_poll_responses() {
         encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
     );
 }
+
+#[test]
+fn test_poll_only_discover_clears_exit_frame_timer() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.last_observe_mode_state = Some(u8::from(nci::TechnologyMask::NfcA));
+    controller.state.exit_frame_start_time = Some(t0);
+    controller.state.exit_frame_timeout = Duration::from_millis(50);
+
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
+    );
+
+    controller.tick(t0 + Duration::from_secs(1)).unwrap();
+    assert!(controller.drain_nci().next().is_none());
+    assert_eq!(controller.state.passive_observe_mode, 0);
+}
