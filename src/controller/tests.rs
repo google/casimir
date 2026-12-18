@@ -2353,3 +2353,63 @@ fn test_dual_poll_listen_collision_resolves_without_deadlock() {
     assert!(activated.contains(&a));
     assert!(activated.contains(&b));
 }
+
+#[test]
+fn test_deactivate_notification_prunes_departed_peer_from_poll_responses() {
+    let t0 = Instant::now();
+    let mut casimir = crate::Casimir::new();
+    let poller = casimir.add_controller(t0).unwrap();
+    let listener = casimir.add_controller(t0).unwrap();
+
+    casimir
+        .handle_nci(
+            poller,
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    casimir
+        .handle_nci(
+            listener,
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    let _ = casimir.drain_nci().count();
+
+    let poll_at = casimir.next_deadline().unwrap();
+    casimir.tick(poll_at);
+    // Listener disconnects before finish_poll_cycle fires.
+    assert!(casimir.remove_device(listener, poll_at));
+    let finish_at = casimir.next_deadline().unwrap();
+    casimir.tick(finish_at);
+    let _ = casimir.drain_nci().count();
+
+    // Poller must remain in Discovery rather than stalling in WaitForSelectResponse.
+    casimir
+        .handle_nci(
+            poller,
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            finish_at,
+        )
+        .unwrap();
+    assert_eq!(
+        casimir.drain_nci().next().unwrap().1,
+        encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
+    );
+}
