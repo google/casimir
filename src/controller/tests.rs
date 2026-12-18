@@ -2413,3 +2413,20 @@ fn test_deactivate_notification_prunes_departed_peer_from_poll_responses() {
         encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
     );
 }
+
+#[test]
+fn test_set_passive_observer_tech_returns_matching_response() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    let tech_mask = u8::from(nci::TechnologyMask::NfcA);
+
+    controller
+        .handle_nci(&encode(nci::AndroidSetPassiveObserverTechCommand { tech_mask }), t0)
+        .unwrap();
+
+    assert_eq!(controller.state.passive_observe_mode, tech_mask);
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::AndroidSetPassiveObserverTechResponse { status: nci::Status::Ok })
+    );
+}

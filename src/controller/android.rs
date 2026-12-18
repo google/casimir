@@ -88,7 +88,7 @@ impl Controller {
         self.state.exit_frame_start_time = None;
         self.sync_observe_mode_timers(now);
 
-        self.send_control(nci::AndroidPassiveObserveModeResponse { status: nci::Status::Ok })?;
+        self.send_control(nci::AndroidSetPassiveObserverTechResponse { status: nci::Status::Ok })?;
         Ok(())
     }
 
