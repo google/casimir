@@ -15,6 +15,7 @@
 use crate::packets::nci;
 use log::{info, warn};
 use std::convert::TryFrom;
+use std::time::Duration;
 
 use super::{ConfigParameters, Controller, LogicalConnection, Result, RfState};
 
@@ -40,6 +41,8 @@ impl Controller {
             nci::ResetType::ResetConfig => {
                 self.state.config_parameters = ConfigParameters::default();
                 self.state.listen_routing_table.clear();
+                self.state.exit_frames.clear();
+                self.state.exit_frame_timeout = Duration::ZERO;
             }
         }
 
@@ -54,6 +57,9 @@ impl Controller {
         }
         self.state.pending_listen_routing_table.clear();
         self.state.power_sub_state = nci::PowerState::SwitchedOnState;
+        self.state.passive_observe_mode = u8::from(nci::PassiveObserveMode::Disable);
+        self.state.last_observe_mode_state = None;
+        self.state.exit_frame_start_time = None;
         self.clear_discovery_timers();
 
         self.send_control(nci::CoreResetResponse { status: nci::Status::Ok })?;

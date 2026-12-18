@@ -2413,3 +2413,103 @@ fn test_deactivate_notification_prunes_departed_peer_from_poll_responses() {
         encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
     );
 }
+
+#[test]
+fn test_core_reset_clears_observe_mode_and_exit_frame_timer() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.last_observe_mode_state = Some(u8::from(nci::TechnologyMask::NfcA));
+    controller.state.exit_frame_start_time = Some(t0);
+    controller.state.exit_frame_timeout = Duration::from_millis(50);
+
+    controller
+        .handle_nci(&encode(nci::CoreResetCommand { reset_type: nci::ResetType::ResetConfig }), t0)
+        .unwrap();
+    while controller.drain_nci().next().is_some() {}
+
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
+    );
+
+    controller.tick(t0 + Duration::from_secs(1)).unwrap();
+    assert!(controller.drain_nci().next().is_none());
+    assert_eq!(controller.state.passive_observe_mode, u8::from(nci::PassiveObserveMode::Disable));
+}
+
+#[test]
+fn test_core_reset_disables_active_observe_mode_and_clears_exit_frames() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller
+        .handle_nci(
+            &encode(nci::AndroidPassiveObserveModeCommand {
+                passive_observe_mode: nci::PassiveObserveMode::try_from(0x01).unwrap(),
+            }),
+            t0,
+        )
+        .unwrap();
+    controller
+        .handle_nci(
+            &encode(nci::AndroidSetPassiveObserverExitFrameCommand {
+                more: 0,
+                timeout: 250,
+                exit_frames: vec![nci::ExitFrameEntry {
+                    qualifier_type: 0x00,
+                    field_value: vec![0x01, 0xaa, 0xbb, 0xff, 0xff],
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    while controller.drain_nci().next().is_some() {}
+
+    controller
+        .handle_nci(&encode(nci::CoreResetCommand { reset_type: nci::ResetType::ResetConfig }), t0)
+        .unwrap();
+    while controller.drain_nci().next().is_some() {}
+
+    assert_eq!(controller.state.passive_observe_mode, u8::from(nci::PassiveObserveMode::Disable));
+    assert_eq!(controller.state.exit_frames.len(), 0);
+    assert_eq!(controller.state.exit_frame_timeout, Duration::ZERO);
+}
+
+#[test]
+fn test_poll_only_discover_clears_exit_frame_timer() {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    controller.state.last_observe_mode_state = Some(u8::from(nci::TechnologyMask::NfcA));
+    controller.state.exit_frame_start_time = Some(t0);
+    controller.state.exit_frame_timeout = Duration::from_millis(50);
+
+    controller
+        .handle_nci(
+            &encode(nci::RfDiscoverCommand {
+                configurations: vec![nci::DiscoverConfiguration {
+                    technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                    discovery_frequency: 1,
+                }],
+            }),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
+    );
+
+    controller.tick(t0 + Duration::from_secs(1)).unwrap();
+    assert!(controller.drain_nci().next().is_none());
+    assert_eq!(controller.state.passive_observe_mode, 0);
+}

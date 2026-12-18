@@ -256,6 +256,8 @@ impl Controller {
         });
         if has_poll && !has_listen {
             self.state.passive_observe_mode = 0;
+            self.state.last_observe_mode_state = None;
+            self.state.exit_frame_start_time = None;
         }
         self.enter_discovery(now);
 
