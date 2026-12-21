@@ -27,11 +27,15 @@ jobs:
         targets: ""
         components: rustfmt, clippy
     - name: Build
-      run: cargo build
+      run: cargo build --workspace
+    - name: Check casimir-tag without cli features
+      run: cargo check -p casimir-tag
     - name: Test
-      run: cargo test
+      run: cargo test --workspace
     - name: Fmt
-      run: cargo fmt --check --quiet
+      run: cargo fmt --all --check --quiet
     - name: Clippy
-      run: cargo clippy --no-deps -- --deny warnings
+      run: cargo clippy --workspace --no-deps -- --deny warnings
+    - name: Clippy casimir-tag all targets
+      run: cargo clippy -p casimir-tag --all-targets --no-deps -- --deny warnings
 

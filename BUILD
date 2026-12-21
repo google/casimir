@@ -76,3 +76,32 @@ rust_test(
     name = "casimir_tests",
     crate = ":casimir_lib",
 )
+
+rust_library(
+    name = "casimir_tag_lib",
+    srcs = [
+        "crates/casimir-tag/src/apdu.rs",
+        "crates/casimir-tag/src/lib.rs",
+        "crates/casimir-tag/src/t4at/desfire.rs",
+        "crates/casimir-tag/src/t4at/mod.rs",
+        "crates/casimir-tag/src/t4at/tests/desfire_discovery_tests.rs",
+        "crates/casimir-tag/src/t4at/tests/desfire_tests.rs",
+        "crates/casimir-tag/src/t4at/tests/fault_tests.rs",
+        "crates/casimir-tag/src/t4at/tests/mod.rs",
+        "crates/casimir-tag/src/t4at/tests/read_tests.rs",
+        "crates/casimir-tag/src/t4at/tests/session_tests.rs",
+        "crates/casimir-tag/src/t4at/tests/write_tests.rs",
+    ],
+    crate_name = "casimir_tag",
+    crate_root = "crates/casimir-tag/src/lib.rs",
+    edition = "2024",
+    deps = [
+        ":casimir_lib",
+        "@log",
+    ],
+)
+
+rust_test(
+    name = "casimir_tag_tests",
+    crate = ":casimir_tag_lib",
+)
