@@ -15,6 +15,7 @@
 use crate::packets::nci;
 use log::{info, warn};
 use std::convert::TryFrom;
+use std::time::Instant;
 
 use super::{ConfigParameters, Controller, LogicalConnection, Result, RfState};
 
@@ -114,7 +115,11 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) fn core_set_config(&mut self, cmd: &nci::CoreSetConfigCommand) -> Result<()> {
+    pub(super) fn core_set_config(
+        &mut self,
+        cmd: &nci::CoreSetConfigCommand,
+        now: Instant,
+    ) -> Result<()> {
         info!("[{}] CORE_SET_CONFIG_CMD", self.id);
 
         let invalid_parameters: Vec<_> = cmd
@@ -146,6 +151,8 @@ impl Controller {
                 }
             })
             .collect();
+
+        self.sync_poll_timers(now);
 
         self.send_control(nci::CoreSetConfigResponse {
             status: if invalid_parameters.is_empty() {

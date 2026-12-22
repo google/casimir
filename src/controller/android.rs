@@ -70,7 +70,7 @@ impl Controller {
             };
         self.state.last_observe_mode_state = None;
         self.state.exit_frame_start_time = None;
-        self.sync_observe_mode_timers(now);
+        self.sync_poll_timers(now);
         self.send_control(nci::AndroidPassiveObserveModeResponse { status: nci::Status::Ok })?;
         Ok(())
     }
@@ -86,7 +86,7 @@ impl Controller {
         self.state.passive_observe_mode = cmd.tech_mask();
         self.state.last_observe_mode_state = None;
         self.state.exit_frame_start_time = None;
-        self.sync_observe_mode_timers(now);
+        self.sync_poll_timers(now);
 
         self.send_control(nci::AndroidPassiveObserveModeResponse { status: nci::Status::Ok })?;
         Ok(())

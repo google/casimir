@@ -507,7 +507,7 @@ impl Controller {
                 self.state.last_observe_mode_state = Some(self.state.passive_observe_mode);
                 self.state.passive_observe_mode = u8::from(nci::PassiveObserveMode::Disable);
                 self.state.exit_frame_start_time = Some(now);
-                self.sync_observe_mode_timers(now + POLL_INTERVAL);
+                self.sync_poll_timers(now + POLL_INTERVAL);
 
                 self.send_control(nci::PassiveObserverSuspendedNotification {
                     exit_frame_type,
@@ -620,7 +620,7 @@ impl Controller {
         let sel_res = int_protocol << 5;
         info!("[{}] nfca_poll_response()", self.id);
 
-        if self.state.rf_state != RfState::Discovery {
+        if self.state.rf_state != RfState::Discovery || !self.can_poll() {
             return Ok(());
         }
 

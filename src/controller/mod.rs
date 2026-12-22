@@ -359,16 +359,24 @@ impl Controller {
         })
     }
 
+    fn can_poll(&self) -> bool {
+        self.state.passive_observe_mode == 0
+            && self.state.config_parameters.is_polling_enabled()
+            && self.has_poll_configuration()
+    }
+
     fn clear_discovery_timers(&mut self) {
         self.state.poll_timer = PollTimer::Idle;
     }
 
-    fn sync_observe_mode_timers(&mut self, poll_at: Instant) {
-        if self.state.passive_observe_mode != 0 {
+    fn sync_poll_timers(&mut self, poll_at: Instant) {
+        if !self.can_poll() {
             self.clear_discovery_timers();
+            if self.state.rf_state == RfState::Discovery {
+                self.state.rf_poll_responses.clear();
+            }
         } else if self.state.rf_state == RfState::Discovery
             && self.state.poll_timer == PollTimer::Idle
-            && self.has_poll_configuration()
         {
             self.state.poll_timer = PollTimer::NextPollAt(poll_at);
         }
@@ -376,12 +384,9 @@ impl Controller {
 
     fn enter_discovery(&mut self, poll_at: Instant) {
         self.state.rf_state = RfState::Discovery;
+        self.state.rf_poll_responses.clear();
         self.state.poll_timer =
-            if self.state.passive_observe_mode == 0 && self.has_poll_configuration() {
-                PollTimer::NextPollAt(poll_at)
-            } else {
-                PollTimer::Idle
-            };
+            if self.can_poll() { PollTimer::NextPollAt(poll_at) } else { PollTimer::Idle };
     }
 
     fn send_nci_packet(&mut self, packet: &[u8]) -> Result<()> {
@@ -452,7 +457,7 @@ impl Controller {
             CorePacket(packet) => match packet.specialize() {
                 Ok(CoreResetCommand(ref cmd)) => self.core_reset(cmd),
                 Ok(CoreInitCommand(cmd)) => self.core_init(cmd),
-                Ok(CoreSetConfigCommand(ref cmd)) => self.core_set_config(cmd),
+                Ok(CoreSetConfigCommand(ref cmd)) => self.core_set_config(cmd, now),
                 Ok(CoreGetConfigCommand(ref cmd)) => self.core_config(cmd),
                 Ok(CoreConnCreateCommand(ref cmd)) => self.core_conn_create(cmd),
                 Ok(CoreConnCloseCommand(ref cmd)) => self.core_conn_close(cmd),
@@ -658,7 +663,7 @@ impl Controller {
                 push(exit_start + timeout);
             }
 
-            if self.state.passive_observe_mode == 0 {
+            if self.can_poll() {
                 match self.state.poll_timer {
                     PollTimer::Idle => (),
                     PollTimer::NextPollAt(t) | PollTimer::AwaitingResponses { deadline: t, .. } => {
@@ -710,13 +715,13 @@ impl Controller {
                 self.state.exit_frame_start_time = None;
                 self.state.passive_observe_mode =
                     self.state.last_observe_mode_state.unwrap_or(nci::TechnologyMask::AllOn.into());
-                self.sync_observe_mode_timers(now);
+                self.sync_poll_timers(now);
                 info!("Turning observe mode back on, exit frame timeout has passed.");
                 self.send_control(nci::PassiveObserverResumedNotification {})?;
             }
         }
 
-        if self.state.passive_observe_mode != 0 {
+        if !self.can_poll() {
             return Ok(());
         }
 
@@ -793,7 +798,7 @@ impl Controller {
             return Ok(());
         }
         if self.state.rf_poll_responses.is_empty() {
-            self.state.poll_timer = if self.has_poll_configuration() {
+            self.state.poll_timer = if self.can_poll() {
                 PollTimer::NextPollAt((started_at + POLL_INTERVAL).max(now))
             } else {
                 PollTimer::Idle
