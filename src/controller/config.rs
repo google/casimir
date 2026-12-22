@@ -30,6 +30,8 @@ pub(super) enum ConfigError {
 type Result<T> = std::result::Result<T, ConfigError>;
 
 const DEFAULT_TOTAL_DURATION: u16 = 1000;
+const CON_DISCOVERY_PARAM_POLL_ENABLE: u8 = 0x01; // [NCI] Table 47: bit 0 enables Poll Mode.
+const DEFAULT_CON_DISCOVERY_PARAM: u8 = CON_DISCOVERY_PARAM_POLL_ENABLE;
 const DEFAULT_LA_BIT_FRAME_SDD: u8 = 0x10;
 const DEFAULT_LA_PLATFORM_CONFIG: u8 = 0x0c;
 const DEFAULT_LA_SEL_INFO: u8 = 0x60; // Supports ISO-DEP and NFC-DEP.
@@ -43,7 +45,7 @@ const DEFAULT_T3T_IDENTIFIER: [u8; 18] = [0; 18];
 /// See [NCI] Table 46: Common Parameters for Discovery Configuration.
 const DEFAULTS: &[(nci::ConfigParameterId, &[u8])] = &[
     (nci::ConfigParameterId::TotalDuration, &DEFAULT_TOTAL_DURATION.to_le_bytes()),
-    (nci::ConfigParameterId::ConDiscoveryParam, &[0x01]), // [NCI] Table 47
+    (nci::ConfigParameterId::ConDiscoveryParam, &[DEFAULT_CON_DISCOVERY_PARAM]), // [NCI] Table 47
     (nci::ConfigParameterId::PowerState, &[0x02]),
     (nci::ConfigParameterId::PaBailOut, &[0x00]),
     (nci::ConfigParameterId::PaDevicesLimit, &[0xff]),
@@ -146,6 +148,13 @@ impl ConfigParameters {
 
     fn get_u8(&self, id: nci::ConfigParameterId) -> Option<u8> {
         self.values.get(&id).and_then(|value| value.first().copied())
+    }
+
+    pub(super) fn is_polling_enabled(&self) -> bool {
+        self.get_u8(nci::ConfigParameterId::ConDiscoveryParam)
+            .unwrap_or(DEFAULT_CON_DISCOVERY_PARAM)
+            & CON_DISCOVERY_PARAM_POLL_ENABLE
+            != 0
     }
 
     pub(super) fn la_bit_frame_sdd(&self) -> u8 {

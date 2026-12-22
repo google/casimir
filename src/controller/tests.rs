@@ -512,7 +512,7 @@ fn test_controller_core_commands() {
             nci::ConfigParameter { id: nci::ConfigParameterId::PaBailOut, value: vec![0x01] },
         ],
     };
-    assert!(controller.core_set_config(&set_config).is_ok());
+    assert!(controller.core_set_config(&set_config, now).is_ok());
     assert_eq!(
         controller.state.config_parameters.get(nci::ConfigParameterId::TotalDuration).unwrap(),
         400u16.to_le_bytes()
@@ -2412,4 +2412,276 @@ fn test_deactivate_notification_prunes_departed_peer_from_poll_responses() {
         casimir.drain_nci().next().unwrap().1,
         encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
     );
+}
+
+const CON_DISCOVERY_PARAM_POLL_DISABLED: u8 = 0x00;
+const CON_DISCOVERY_PARAM_POLL_ENABLED: u8 = 0x01;
+const CON_DISCOVERY_PARAM_POLL_DISABLED_BIT1_SET: u8 = 0x02;
+const CON_DISCOVERY_PARAM_POLL_ENABLED_BIT1_SET: u8 = 0x03;
+
+fn set_con_discovery_param_cmd(value: u8) -> Vec<u8> {
+    encode(nci::CoreSetConfigCommand {
+        parameters: vec![nci::ConfigParameter {
+            id: nci::ConfigParameterId::ConDiscoveryParam,
+            value: vec![value],
+        }],
+    })
+}
+
+fn poll_listen_discover_cmd() -> Vec<u8> {
+    encode(nci::RfDiscoverCommand {
+        configurations: vec![
+            nci::DiscoverConfiguration {
+                technology_and_mode: nci::RfTechnologyAndMode::NfcAPassivePollMode,
+                discovery_frequency: 1,
+            },
+            nci::DiscoverConfiguration {
+                technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+                discovery_frequency: 1,
+            },
+        ],
+    })
+}
+
+fn core_set_config_ok_rsp() -> Vec<u8> {
+    encode(nci::CoreSetConfigResponse { status: nci::Status::Ok, parameters: vec![] })
+}
+
+fn discover_select_cmd() -> Vec<u8> {
+    encode(nci::RfDiscoverSelectCommand {
+        rf_discovery_id: nci::RfDiscoveryId::from_index(0),
+        rf_protocol: nci::RfProtocolType::IsoDep,
+        rf_interface: nci::RfInterfaceType::IsoDep,
+    })
+}
+
+#[test]
+fn test_con_discovery_param_bit0_clear_skips_poll_frames() -> Result<()> {
+    for param in [CON_DISCOVERY_PARAM_POLL_DISABLED, CON_DISCOVERY_PARAM_POLL_DISABLED_BIT1_SET] {
+        let t0 = Instant::now();
+        let mut controller = Controller::new(NFCC_ID, t0);
+
+        controller.handle_nci(&set_con_discovery_param_cmd(param), t0)?;
+        assert_eq!(read_nci(&mut controller), core_set_config_ok_rsp());
+
+        controller.handle_nci(&poll_listen_discover_cmd(), t0)?;
+        assert_eq!(
+            read_nci(&mut controller),
+            encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
+        );
+
+        assert_eq!(controller.next_deadline(), None, "param={param:#04x}");
+        controller.tick(t0)?;
+        controller.tick(t0 + POLL_INTERVAL)?;
+        assert_no_rf_packet(&mut controller);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_con_discovery_param_bit0_set_emits_poll_frames() -> Result<()> {
+    for param in [CON_DISCOVERY_PARAM_POLL_ENABLED, CON_DISCOVERY_PARAM_POLL_ENABLED_BIT1_SET] {
+        let t0 = Instant::now();
+        let mut controller = Controller::new(NFCC_ID, t0);
+
+        controller.handle_nci(&set_con_discovery_param_cmd(param), t0)?;
+        assert_eq!(read_nci(&mut controller), core_set_config_ok_rsp());
+
+        controller.handle_nci(&poll_listen_discover_cmd(), t0)?;
+        assert_eq!(
+            read_nci(&mut controller),
+            encode(nci::RfDiscoverResponse { status: nci::Status::Ok })
+        );
+
+        assert_eq!(controller.next_deadline(), Some(t0), "param={param:#04x}");
+        controller.tick(t0)?;
+        assert!(
+            matches!(
+                controller.drain_rf().next().unwrap().specialize().unwrap(),
+                rf::RfPacketChild::PollCommand(_)
+            ),
+            "param={param:#04x}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_con_discovery_param_pause_discards_buffered_poll_responses() -> Result<()> {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+
+    controller.handle_nci(&poll_listen_discover_cmd(), t0)?;
+    let _rsp = read_nci(&mut controller);
+    controller.tick(t0)?;
+    let _poll = controller.drain_rf().next().unwrap();
+
+    controller.handle_rf(&nfca_poll_response_packet(PEER_ID)?, t0 + Duration::from_millis(10))?;
+
+    let pause_at = t0 + Duration::from_millis(50);
+    controller
+        .handle_nci(&set_con_discovery_param_cmd(CON_DISCOVERY_PARAM_POLL_DISABLED), pause_at)?;
+    assert_eq!(read_nci(&mut controller), core_set_config_ok_rsp());
+    assert_eq!(controller.next_deadline(), None);
+
+    controller.handle_nci(&discover_select_cmd(), pause_at)?;
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDiscoverSelectResponse { status: nci::Status::Rejected })
+    );
+    Ok(())
+}
+
+#[test]
+fn test_con_discovery_param_paused_drops_late_poll_response() -> Result<()> {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+
+    controller.handle_nci(&poll_listen_discover_cmd(), t0)?;
+    let _rsp = read_nci(&mut controller);
+    controller.tick(t0)?;
+    let _poll = controller.drain_rf().next().unwrap();
+
+    let pause_at = t0 + Duration::from_millis(50);
+    controller
+        .handle_nci(&set_con_discovery_param_cmd(CON_DISCOVERY_PARAM_POLL_DISABLED), pause_at)?;
+    assert_eq!(read_nci(&mut controller), core_set_config_ok_rsp());
+
+    let late_resp_at = pause_at + Duration::from_millis(10);
+    controller.handle_rf(&nfca_poll_response_packet(PEER_ID)?, late_resp_at)?;
+    controller.handle_nci(&discover_select_cmd(), late_resp_at)?;
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDiscoverSelectResponse { status: nci::Status::Rejected })
+    );
+    Ok(())
+}
+
+#[test]
+fn test_con_discovery_param_pauses_and_resumes_polling_during_discovery() -> Result<()> {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+
+    controller.handle_nci(&poll_listen_discover_cmd(), t0)?;
+    let _rsp = read_nci(&mut controller);
+
+    controller.tick(t0)?;
+    assert!(matches!(
+        controller.drain_rf().next().unwrap().specialize().unwrap(),
+        rf::RfPacketChild::PollCommand(_)
+    ));
+
+    let pause_at = t0 + Duration::from_millis(50);
+    controller
+        .handle_nci(&set_con_discovery_param_cmd(CON_DISCOVERY_PARAM_POLL_DISABLED), pause_at)?;
+    assert_eq!(read_nci(&mut controller), core_set_config_ok_rsp());
+    assert_eq!(controller.next_deadline(), None);
+
+    controller.tick(t0 + POLL_RESPONSE_TIMEOUT)?;
+    controller.tick(t0 + 2 * POLL_INTERVAL)?;
+    assert_no_rf_packet(&mut controller);
+    assert_eq!(controller.state.rf_state, RfState::Discovery);
+
+    let resume_at = t0 + 2 * POLL_INTERVAL;
+    controller
+        .handle_nci(&set_con_discovery_param_cmd(CON_DISCOVERY_PARAM_POLL_ENABLED), resume_at)?;
+    assert_eq!(read_nci(&mut controller), core_set_config_ok_rsp());
+    assert_eq!(controller.next_deadline(), Some(resume_at));
+
+    controller.tick(resume_at)?;
+    assert!(matches!(
+        controller.drain_rf().next().unwrap().specialize().unwrap(),
+        rf::RfPacketChild::PollCommand(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_con_discovery_param_poll_disabled_preserves_listen_mode() -> Result<()> {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+
+    controller.handle_nci(&set_con_discovery_param_cmd(CON_DISCOVERY_PARAM_POLL_DISABLED), t0)?;
+    let _rsp = read_nci(&mut controller);
+    controller.handle_nci(&poll_listen_discover_cmd(), t0)?;
+    let _rsp = read_nci(&mut controller);
+
+    controller.handle_rf(&poll_command_packet(PEER_ID)?, t0)?;
+    assert!(matches!(
+        controller.drain_rf().next().unwrap().specialize().unwrap(),
+        rf::RfPacketChild::NfcAPollResponse(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_con_discovery_param_poll_disabled_holds_across_observe_mode_disable() -> Result<()> {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+
+    controller.handle_nci(&set_con_discovery_param_cmd(CON_DISCOVERY_PARAM_POLL_DISABLED), t0)?;
+    let _rsp = read_nci(&mut controller);
+    controller.handle_nci(
+        &encode(nci::AndroidPassiveObserveModeCommand {
+            passive_observe_mode: nci::PassiveObserveMode::try_from(0x01).unwrap(),
+        }),
+        t0,
+    )?;
+    let _rsp = read_nci(&mut controller);
+    controller.handle_nci(&poll_listen_discover_cmd(), t0)?;
+    let _rsp = read_nci(&mut controller);
+
+    let t1 = t0 + Duration::from_millis(50);
+    controller.handle_nci(
+        &encode(nci::AndroidPassiveObserveModeCommand {
+            passive_observe_mode: nci::PassiveObserveMode::Disable,
+        }),
+        t1,
+    )?;
+    let _rsp = read_nci(&mut controller);
+
+    assert_eq!(controller.next_deadline(), None);
+    controller.tick(t1)?;
+    controller.tick(t1 + POLL_INTERVAL)?;
+    assert_no_rf_packet(&mut controller);
+    Ok(())
+}
+
+#[test]
+fn test_con_discovery_param_paused_during_poll_active_clears_stale_responses_on_discovery()
+-> Result<()> {
+    let t0 = Instant::now();
+    let mut controller = Controller::new(NFCC_ID, t0);
+    enter_poll_active(&mut controller, t0)?;
+
+    let pause_at = t0 + Duration::from_millis(50);
+    controller
+        .handle_nci(&set_con_discovery_param_cmd(CON_DISCOVERY_PARAM_POLL_DISABLED), pause_at)?;
+    assert_eq!(read_nci(&mut controller), core_set_config_ok_rsp());
+
+    let deactivate_at = pause_at + Duration::from_millis(10);
+    controller.handle_nci(
+        &encode(nci::RfDeactivateCommand { deactivation_type: nci::DeactivationType::Discovery }),
+        deactivate_at,
+    )?;
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDeactivateResponse { status: nci::Status::Ok })
+    );
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDeactivateNotification {
+            deactivation_type: nci::DeactivationType::Discovery,
+            deactivation_reason: nci::DeactivationReason::DhRequest,
+        })
+    );
+    assert_eq!(controller.state.rf_state, RfState::Discovery);
+    assert_eq!(controller.next_deadline(), None);
+
+    controller.handle_nci(&discover_select_cmd(), deactivate_at)?;
+    assert_eq!(
+        read_nci(&mut controller),
+        encode(nci::RfDiscoverSelectResponse { status: nci::Status::Rejected })
+    );
+    Ok(())
 }
