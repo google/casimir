@@ -1969,6 +1969,8 @@ const ISODEP_INT_PROTOCOL: u8 = 0x01;
 const DEFAULT_BIT_FRAME_SDD: u8 = 0x08;
 const RATS_RESPONSE_BYTES: [u8; 5] = [0x05, 0x78, 0x80, 0x71, 0x02];
 const SAMPLE_APDU: [u8; 2] = [0x90, 0x00];
+const RF_INTF_ACTIVATED_NTF_HEADER: [u8; 2] = [0x61, 0x05];
+const RATS_PARAM_FSD_256: u8 = 0x80;
 
 fn rf_link_loss_ntf() -> Vec<u8> {
     encode(nci::RfDeactivateNotification {
@@ -2683,5 +2685,350 @@ fn test_con_discovery_param_paused_during_poll_active_clears_stale_responses_on_
         read_nci(&mut controller),
         encode(nci::RfDiscoverSelectResponse { status: nci::Status::Rejected })
     );
+    Ok(())
+}
+
+fn rf_field_info_ntf(rf_field_status: nci::RfFieldStatus) -> Vec<u8> {
+    encode(nci::RfFieldInfoNotification { rf_field_status })
+}
+
+fn rf_discover_cmd(technology_and_mode: nci::RfTechnologyAndMode) -> Vec<u8> {
+    encode(nci::RfDiscoverCommand {
+        configurations: vec![nci::DiscoverConfiguration {
+            technology_and_mode,
+            discovery_frequency: 1,
+        }],
+    })
+}
+
+fn rf_deactivate_cmd(deactivation_type: nci::DeactivationType) -> Vec<u8> {
+    encode(nci::RfDeactivateCommand { deactivation_type })
+}
+
+fn rf_deactivate_ntf(
+    deactivation_type: nci::DeactivationType,
+    deactivation_reason: nci::DeactivationReason,
+) -> Vec<u8> {
+    encode(nci::RfDeactivateNotification { deactivation_type, deactivation_reason })
+}
+
+fn rf_deactivate_packet(type_: rf::DeactivateType) -> Result<rf::RfPacket> {
+    Ok(rf::DeactivateNotification {
+        sender: PEER_ID,
+        receiver: NFCC_ID,
+        technology: rf::Technology::NfcA,
+        protocol: rf::Protocol::IsoDep,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: DEFAULT_POWER_LEVEL,
+        type_,
+        reason: rf::DeactivateReason::EndpointRequest,
+    }
+    .try_into()?)
+}
+
+fn setup_with_field_info() -> (Peers, Controller) {
+    let (peers, mut nfcc) = setup();
+    nfcc.state
+        .config_parameters
+        .set(nci::ConfigParameterId::RfFieldInfo, &[RF_FIELD_INFO_ENABLED])
+        .unwrap();
+    (peers, nfcc)
+}
+
+fn setup_listen_active_with_field_info() -> (Peers, Controller) {
+    let (peers, mut nfcc) = setup_with_field_info();
+    nfcc.state.remote_field_status = rf::FieldStatus::FieldOn;
+    enter_listen_active(&peers, &mut nfcc);
+    (peers, nfcc)
+}
+
+fn setup_listen_sleep_with_field_info() -> (Peers, Controller) {
+    let (peers, mut nfcc) = setup_with_field_info();
+    nfcc.state.rf_state = RfState::ListenSleep { id: PEER_ID };
+    nfcc.state.remote_field_status = rf::FieldStatus::FieldOn;
+    nfcc.state.last_rf_received_time = Some(peers.now);
+    (peers, nfcc)
+}
+
+#[test]
+fn test_listen_sleep_reselect_keeps_rf_field_on_until_link_loss() {
+    let t0 = Instant::now();
+    let mut casimir = crate::Casimir::new();
+    let poller = casimir.add_controller(t0).unwrap();
+    let listener = casimir.add_controller(t0).unwrap();
+
+    let enable_field_info = encode(nci::CoreSetConfigCommand {
+        parameters: vec![nci::ConfigParameter {
+            id: nci::ConfigParameterId::RfFieldInfo,
+            value: vec![RF_FIELD_INFO_ENABLED],
+        }],
+    });
+    casimir.handle_nci(listener, &enable_field_info, t0).unwrap();
+    casimir
+        .handle_nci(listener, &rf_discover_cmd(nci::RfTechnologyAndMode::NfcAPassiveListenMode), t0)
+        .unwrap();
+    casimir
+        .handle_nci(poller, &rf_discover_cmd(nci::RfTechnologyAndMode::NfcAPassivePollMode), t0)
+        .unwrap();
+    let _ = casimir.drain_nci().count();
+
+    let drain_listener = |casimir: &mut crate::Casimir| -> Vec<Vec<u8>> {
+        casimir.drain_nci().filter(|(id, _)| *id == listener).map(|(_, pkt)| pkt).collect()
+    };
+
+    for _ in 0..2 {
+        let next = casimir.next_deadline().unwrap();
+        casimir.tick(next);
+    }
+    let finish_at = t0 + POLL_INTERVAL + POLL_RESPONSE_TIMEOUT;
+    let initial_listener_pkts = drain_listener(&mut casimir);
+    assert_eq!(initial_listener_pkts.len(), 2);
+    assert_eq!(initial_listener_pkts[0], rf_field_info_ntf(nci::RfFieldStatus::FieldDetected));
+    assert_eq!(initial_listener_pkts[1].get(..2), Some(&RF_INTF_ACTIVATED_NTF_HEADER[..]));
+
+    // Poller deactivates to SleepMode and re-selects the sleeping listener.
+    let sleep_at = finish_at + Duration::from_millis(20);
+    casimir
+        .handle_nci(poller, &rf_deactivate_cmd(nci::DeactivationType::SleepMode), sleep_at)
+        .unwrap();
+    assert_eq!(
+        drain_listener(&mut casimir),
+        vec![rf_deactivate_ntf(
+            nci::DeactivationType::SleepMode,
+            nci::DeactivationReason::EndpointRequest,
+        )],
+        "SleepMode must keep the remote RF field on without emitting RF_FIELD_INFO_NTF(0)"
+    );
+
+    let reselect_at = sleep_at + Duration::from_millis(2);
+    casimir.handle_nci(poller, &discover_select_cmd(), reselect_at).unwrap();
+    let reselect_listener_pkts = drain_listener(&mut casimir);
+    assert_eq!(reselect_listener_pkts.len(), 1);
+    assert_eq!(reselect_listener_pkts[0].get(..2), Some(&RF_INTF_ACTIVATED_NTF_HEADER[..]));
+
+    // When RF later times out, the listener emits FieldOff alongside RfLinkLoss.
+    casimir.tick(reselect_at + RF_INACTIVITY_TIMEOUT);
+    assert_eq!(
+        drain_listener(&mut casimir),
+        vec![rf_field_info_ntf(nci::RfFieldStatus::NoFieldDetected), rf_link_loss_ntf()]
+    );
+}
+
+#[test]
+fn test_rf_deactivate_listen_sleep_modes_keep_rf_field_on() -> Result<()> {
+    for (rf_type, nci_type) in [
+        (rf::DeactivateType::SleepMode, nci::DeactivationType::SleepMode),
+        (rf::DeactivateType::SleepAfMode, nci::DeactivationType::SleepAfMode),
+    ] {
+        let (peers, mut nfcc) = setup_listen_active_with_field_info();
+        let t1 = peers.now + Duration::from_millis(10);
+        nfcc.handle_rf(&rf_deactivate_packet(rf_type)?, t1)?;
+
+        assert_eq!(nfcc.state.rf_state, RfState::ListenSleep { id: PEER_ID });
+        assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
+        assert_eq!(nfcc.next_deadline(), Some(t1 + RF_INACTIVITY_TIMEOUT));
+        assert_eq!(
+            read_nci(&mut nfcc),
+            rf_deactivate_ntf(nci_type, nci::DeactivationReason::EndpointRequest)
+        );
+        assert_eq!(nfcc.drain_nci().next(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_dh_deactivate_listen_sleep_keeps_rf_field_on() -> Result<()> {
+    let (peers, mut nfcc) = setup_listen_active_with_field_info();
+    let t1 = peers.now + Duration::from_millis(10);
+    nfcc.handle_nci(&rf_deactivate_cmd(nci::DeactivationType::SleepMode), t1)?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::ListenSleep { id: PEER_ID });
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
+    assert_eq!(nfcc.next_deadline(), Some(t1 + RF_INACTIVITY_TIMEOUT));
+    assert_eq!(read_nci(&mut nfcc), encode(nci::RfDeactivateResponse { status: nci::Status::Ok }));
+    assert_eq!(
+        read_nci(&mut nfcc),
+        rf_deactivate_ntf(nci::DeactivationType::SleepMode, nci::DeactivationReason::DhRequest)
+    );
+    assert_eq!(nfcc.drain_nci().next(), None);
+    Ok(())
+}
+
+#[test]
+fn test_dh_deactivate_discovery_from_listen_active_drops_rf_field() -> Result<()> {
+    let (peers, mut nfcc) = setup_listen_active_with_field_info();
+    let t1 = peers.now + Duration::from_millis(10);
+    nfcc.handle_nci(&rf_deactivate_cmd(nci::DeactivationType::Discovery), t1)?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::Discovery);
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
+    assert_eq!(nfcc.next_deadline(), None);
+    assert_eq!(read_nci(&mut nfcc), encode(nci::RfDeactivateResponse { status: nci::Status::Ok }));
+    assert_eq!(read_nci(&mut nfcc), rf_field_info_ntf(nci::RfFieldStatus::NoFieldDetected));
+    assert_eq!(
+        read_nci(&mut nfcc),
+        rf_deactivate_ntf(nci::DeactivationType::Discovery, nci::DeactivationReason::DhRequest)
+    );
+    assert_eq!(nfcc.drain_nci().next(), None);
+    Ok(())
+}
+
+#[test]
+fn test_dh_deactivate_idle_from_listen_sleep_drops_rf_field() -> Result<()> {
+    let (peers, mut nfcc) = setup_listen_sleep_with_field_info();
+    let t1 = peers.now + Duration::from_millis(10);
+    nfcc.handle_nci(&rf_deactivate_cmd(nci::DeactivationType::IdleMode), t1)?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::Idle);
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
+    assert_eq!(nfcc.next_deadline(), None);
+    assert_eq!(read_nci(&mut nfcc), encode(nci::RfDeactivateResponse { status: nci::Status::Ok }));
+    assert_eq!(read_nci(&mut nfcc), rf_field_info_ntf(nci::RfFieldStatus::NoFieldDetected));
+    assert_eq!(nfcc.drain_nci().next(), None);
+    Ok(())
+}
+
+#[test]
+fn test_dh_deactivate_idle_from_wait_for_select_response_disarms_watchdog() -> Result<()> {
+    let (peers, mut nfcc) = setup_with_field_info();
+    enter_wait_for_select_response(&mut nfcc, peers.now)?;
+    nfcc.state.remote_field_status = rf::FieldStatus::FieldOn;
+    assert_eq!(nfcc.next_deadline(), Some(peers.now + RF_INACTIVITY_TIMEOUT));
+
+    let t1 = peers.now + Duration::from_millis(10);
+    nfcc.handle_nci(&rf_deactivate_cmd(nci::DeactivationType::IdleMode), t1)?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::Idle);
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
+    assert_eq!(nfcc.state.last_rf_received_time, None);
+    assert_eq!(nfcc.next_deadline(), None);
+    assert_eq!(read_nci(&mut nfcc), encode(nci::RfDeactivateResponse { status: nci::Status::Ok }));
+    assert_eq!(read_nci(&mut nfcc), rf_field_info_ntf(nci::RfFieldStatus::NoFieldDetected));
+    assert_eq!(nfcc.drain_nci().next(), None);
+    Ok(())
+}
+
+#[test]
+fn test_dh_deactivate_discovery_from_listen_sleep_rejected_keeps_rf_field() -> Result<()> {
+    let (peers, mut nfcc) = setup_listen_sleep_with_field_info();
+    let t0 = peers.now;
+    let t1 = t0 + Duration::from_millis(10);
+    nfcc.handle_nci(&rf_deactivate_cmd(nci::DeactivationType::Discovery), t1)?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::ListenSleep { id: PEER_ID });
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
+    assert_eq!(nfcc.next_deadline(), Some(t0 + RF_INACTIVITY_TIMEOUT));
+    assert_eq!(
+        read_nci(&mut nfcc),
+        encode(nci::RfDeactivateResponse { status: nci::Status::SemanticError })
+    );
+    assert_eq!(nfcc.drain_nci().next(), None);
+    Ok(())
+}
+
+#[test]
+fn test_listen_sleep_expires_on_rf_inactivity() -> Result<()> {
+    let (peers, mut nfcc) = setup_listen_active_with_field_info();
+    let t1 = peers.now + Duration::from_millis(10);
+    nfcc.handle_rf(&rf_deactivate_packet(rf::DeactivateType::SleepMode)?, t1)?;
+    let _ = nfcc.drain_nci().count();
+
+    assert_eq!(nfcc.state.rf_state, RfState::ListenSleep { id: PEER_ID });
+    assert_eq!(nfcc.next_deadline(), Some(t1 + RF_INACTIVITY_TIMEOUT));
+
+    nfcc.tick(t1 + RF_INACTIVITY_TIMEOUT)?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::Discovery);
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
+    assert_eq!(nfcc.next_deadline(), None);
+    assert_eq!(read_nci(&mut nfcc), rf_field_info_ntf(nci::RfFieldStatus::NoFieldDetected));
+    assert_eq!(read_nci(&mut nfcc), rf_link_loss_ntf());
+    assert_eq!(nfcc.drain_nci().next(), None);
+    Ok(())
+}
+
+fn assert_listen_sleep_watchdog_ignores_field_info(field_status: rf::FieldStatus) -> Result<()> {
+    let (peers, mut nfcc) = setup();
+    let t0 = peers.now;
+    nfcc.state.rf_state = RfState::ListenSleep { id: PEER_ID };
+    nfcc.state.remote_field_status = rf::FieldStatus::FieldOn;
+    nfcc.state.last_rf_received_time = Some(t0);
+
+    let t1 = t0 + PARTIAL_INACTIVITY_WINDOW;
+    nfcc.handle_rf(&field_info_packet(OTHER_PEER_ID, field_status)?, t1)?;
+    assert_eq!(nfcc.state.remote_field_status, field_status);
+    assert_eq!(nfcc.next_deadline(), Some(t0 + RF_INACTIVITY_TIMEOUT));
+
+    nfcc.tick(t1 + PARTIAL_INACTIVITY_WINDOW)?;
+
+    assert_eq!(nfcc.state.rf_state, RfState::Discovery);
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
+    assert_eq!(read_nci(&mut nfcc), rf_link_loss_ntf());
+    assert_eq!(nfcc.drain_nci().next(), None);
+    Ok(())
+}
+
+#[test]
+fn test_listen_sleep_watchdog_ignores_passive_field_info() -> Result<()> {
+    assert_listen_sleep_watchdog_ignores_field_info(rf::FieldStatus::FieldOn)
+}
+
+#[test]
+fn test_listen_sleep_watchdog_ignores_passive_field_off() -> Result<()> {
+    assert_listen_sleep_watchdog_ignores_field_info(rf::FieldStatus::FieldOff)
+}
+
+#[test]
+fn test_t4at_select_emits_field_on_before_activation_when_field_off() -> Result<()> {
+    let (peers, mut nfcc) = setup_with_field_info();
+    let t0 = peers.now;
+    nfcc.state.discover_configuration = vec![nci::DiscoverConfiguration {
+        technology_and_mode: nci::RfTechnologyAndMode::NfcAPassiveListenMode,
+        discovery_frequency: 1,
+    }];
+    nfcc.state.rf_state = RfState::Discovery;
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
+
+    let select: rf::RfPacket = rf::IsoDepT4ATSelectCommand {
+        sender: PEER_ID,
+        receiver: NFCC_ID,
+        bitrate: rf::BitRate::BitRate106KbitS,
+        power_level: DEFAULT_POWER_LEVEL,
+        param: RATS_PARAM_FSD_256,
+    }
+    .try_into()?;
+    nfcc.handle_rf(&select, t0)?;
+
+    assert!(matches!(nfcc.state.rf_state, RfState::ListenActive { id: PEER_ID, .. }));
+    assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOn);
+    assert_eq!(read_nci(&mut nfcc), rf_field_info_ntf(nci::RfFieldStatus::FieldDetected));
+    assert_eq!(read_nci(&mut nfcc).get(..2), Some(&RF_INTF_ACTIVATED_NTF_HEADER[..]));
+    assert_eq!(nfcc.drain_nci().next(), None);
+    Ok(())
+}
+
+#[test]
+fn test_rf_deactivate_discovery_drops_rf_field() -> Result<()> {
+    for (peers, mut nfcc) in
+        [setup_listen_active_with_field_info(), setup_listen_sleep_with_field_info()]
+    {
+        nfcc.handle_rf(
+            &rf_deactivate_packet(rf::DeactivateType::Discovery)?,
+            peers.now + Duration::from_millis(10),
+        )?;
+
+        assert_eq!(nfcc.state.rf_state, RfState::Discovery);
+        assert_eq!(nfcc.state.remote_field_status, rf::FieldStatus::FieldOff);
+        assert_eq!(nfcc.next_deadline(), None);
+        assert_eq!(read_nci(&mut nfcc), rf_field_info_ntf(nci::RfFieldStatus::NoFieldDetected));
+        assert_eq!(
+            read_nci(&mut nfcc),
+            rf_deactivate_ntf(
+                nci::DeactivationType::Discovery,
+                nci::DeactivationReason::EndpointRequest,
+            )
+        );
+        assert_eq!(nfcc.drain_nci().next(), None);
+    }
     Ok(())
 }

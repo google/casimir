@@ -373,12 +373,14 @@ impl Controller {
                 info!("[{}] RF_DEACTIVATE_NTF", self.id);
                 info!("         Type: {:?}", cmd.deactivation_type());
                 info!("         Reason: DH_Request");
-                self.state.last_rf_received_time = None;
-                self.field_info(rf::FieldStatus::FieldOff, 255, now)?;
+                self.sync_field_on_deactivate(now)?;
                 self.send_control(nci::RfDeactivateNotification {
                     deactivation_type: cmd.deactivation_type(),
                     deactivation_reason: nci::DeactivationReason::DhRequest,
                 })?;
+            }
+            state if state.has_inactivity_watchdog() && self.state.rf_state == RfState::Idle => {
+                self.sync_field_on_deactivate(now)?;
             }
             _ => (),
         }
@@ -400,6 +402,17 @@ impl Controller {
             _ => (),
         }
 
+        Ok(())
+    }
+
+    /// Synchronizes remote RF field status and the inactivity watchdog after
+    /// transitioning out of an active or watchdog-governed RF state.
+    fn sync_field_on_deactivate(&mut self, now: Instant) -> Result<()> {
+        if matches!(self.state.rf_state, RfState::ListenSleep { .. }) {
+            self.state.last_rf_received_time = Some(now);
+        } else {
+            self.field_info(rf::FieldStatus::FieldOff, 255, now)?;
+        }
         Ok(())
     }
 
@@ -431,12 +444,7 @@ impl Controller {
             }
             self.state.remote_field_status = field_status;
         }
-        if !matches!(
-            self.state.rf_state,
-            RfState::PollActive { .. }
-                | RfState::ListenActive { .. }
-                | RfState::WaitForSelectResponse { .. }
-        ) {
+        if !self.state.rf_state.has_inactivity_watchdog() {
             self.state.last_rf_received_time = match field_status {
                 rf::FieldStatus::FieldOn => Some(now),
                 rf::FieldStatus::FieldOff => None,
@@ -691,6 +699,7 @@ impl Controller {
         self.clear_discovery_timers();
         self.state.last_rf_received_time = Some(now);
         self.state.clear_data_segments(nci::ConnId::StaticRf);
+        self.field_info(rf::FieldStatus::FieldOn, cmd.power_level(), now)?;
 
         // [DIGITAL] 14.6.2 RATS Response (Answer To Select)
         // Construct the response from the values passed in the configuration
@@ -856,9 +865,8 @@ impl Controller {
             } else {
                 self.clear_discovery_timers();
             }
-            self.state.last_rf_received_time = None;
             self.state.clear_data_segments(nci::ConnId::StaticRf);
-            self.field_info(rf::FieldStatus::FieldOff, 255, now)?;
+            self.sync_field_on_deactivate(now)?;
             self.send_control(nci::RfDeactivateNotification {
                 deactivation_type: cmd.type_().into(),
                 deactivation_reason: cmd.reason().into(),

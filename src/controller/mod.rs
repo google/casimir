@@ -142,6 +142,20 @@ pub enum RfState {
     },
 }
 
+impl RfState {
+    /// Returns true for states governed by the RF inactivity watchdog, where
+    /// passive `FieldInfo` updates must not arm or disarm `last_rf_received_time`.
+    fn has_inactivity_watchdog(self) -> bool {
+        matches!(
+            self,
+            Self::PollActive { .. }
+                | Self::ListenActive { .. }
+                | Self::ListenSleep { .. }
+                | Self::WaitForSelectResponse { .. }
+        )
+    }
+}
+
 /// State of the emulated eSE (ST) NFCEE.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -641,13 +655,8 @@ impl Controller {
             deadline = Some(deadline.map_or(candidate, |d| d.min(candidate)));
         };
 
-        let rf_active = matches!(
-            self.state.rf_state,
-            RfState::PollActive { .. }
-                | RfState::ListenActive { .. }
-                | RfState::WaitForSelectResponse { .. }
-        );
-        if (rf_active || self.state.remote_field_status == rf_packets::FieldStatus::FieldOn)
+        if (self.state.rf_state.has_inactivity_watchdog()
+            || self.state.remote_field_status == rf_packets::FieldStatus::FieldOn)
             && let Some(last_rx) = self.state.last_rf_received_time
         {
             push(last_rx + RF_INACTIVITY_TIMEOUT);
@@ -686,18 +695,13 @@ impl Controller {
             if self.state.remote_field_status == rf_packets::FieldStatus::FieldOn {
                 self.field_info(rf_packets::FieldStatus::FieldOff, 0, now)?;
             }
-            match self.state.rf_state {
-                RfState::PollActive { .. }
-                | RfState::ListenActive { .. }
-                | RfState::WaitForSelectResponse { .. } => {
-                    self.enter_discovery(now + POLL_INTERVAL);
-                    self.state.clear_data_segments(nci::ConnId::StaticRf);
-                    self.send_control(nci::RfDeactivateNotification {
-                        deactivation_type: nci::DeactivationType::Discovery,
-                        deactivation_reason: nci::DeactivationReason::RfLinkLoss,
-                    })?;
-                }
-                _ => {}
+            if self.state.rf_state.has_inactivity_watchdog() {
+                self.enter_discovery(now + POLL_INTERVAL);
+                self.state.clear_data_segments(nci::ConnId::StaticRf);
+                self.send_control(nci::RfDeactivateNotification {
+                    deactivation_type: nci::DeactivationType::Discovery,
+                    deactivation_reason: nci::DeactivationReason::RfLinkLoss,
+                })?;
             }
         }
 
